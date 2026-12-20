@@ -5,15 +5,27 @@ interface QrCodeCanvasProps {
   value: string;
   size?: number;
   label?: string;
+  caption?: string;
 }
 
-export function QrCodeCanvas({ value, size = 180, label = 'QR Code' }: QrCodeCanvasProps) {
+export function QrCodeCanvas({
+  value,
+  size = 180,
+  label = 'QR Code',
+  caption,
+}: QrCodeCanvasProps) {
   const [dataUrl, setDataUrl] = useState<string>('');
   const [error, setError] = useState<string>('');
 
   useEffect(() => {
+    const cleanValue = value.trim();
+    if (!cleanValue) {
+      setDataUrl('');
+      setError('Wallet address unavailable');
+      return;
+    }
     let active = true;
-    QRCode.toDataURL(value, {
+    QRCode.toDataURL(cleanValue, {
       width: size,
       margin: 2,
       color: {
@@ -57,7 +69,7 @@ export function QrCodeCanvas({ value, size = 180, label = 'QR Code' }: QrCodeCan
   }
 
   return (
-    <div className="inline-flex flex-col items-center p-3 bg-white rounded-xl border border-slate-200">
+    <div className="inline-flex flex-col items-center gap-1.5 p-2.5 bg-white rounded-xl border border-slate-200 shrink-0">
       <img
         src={dataUrl}
         alt={label}
@@ -66,6 +78,11 @@ export function QrCodeCanvas({ value, size = 180, label = 'QR Code' }: QrCodeCan
         referrerPolicy="no-referrer"
         className="block rounded"
       />
+      {caption && (
+        <span className="text-[10px] font-medium text-slate-600 text-center leading-tight">
+          {caption}
+        </span>
+      )}
     </div>
   );
 }

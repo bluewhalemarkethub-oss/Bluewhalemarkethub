@@ -7,7 +7,7 @@ import type {
 
 export type AuthMode = 'firebase' | 'jwt';
 
-export const ADMIN_EMAIL = 'johnblessing9977@gmail.com';
+export const ADMIN_EMAIL = 'bluewhalemarkethub@gmail.com';
 export const SUPPORT_EMAIL = 'Bluewhalemarkethub@gmail.com';
 export const REGISTRATION_FEE_USD = 10;
 
@@ -18,6 +18,13 @@ export type PaymentStatus =
   | 'pending_verification'
   | 'verified'
   | 'rejected';
+
+export type VerificationState =
+  | 'pending_payment'
+  | 'under_review'
+  | 'approved'
+  | 'rejected'
+  | 'suspended';
 
 export type AccountStatus =
   | 'Pending Payment'
@@ -232,6 +239,32 @@ export function isUserAccountApproved(
   return hasDashboardAccess(user);
 }
 
+export function getVerificationState(
+  user:
+    | Pick<
+        UserAccount,
+        | 'role'
+        | 'email'
+        | 'status'
+        | 'account_status'
+        | 'payment_status'
+        | 'registrationPaymentStatus'
+        | 'dashboard_access'
+      >
+    | null
+    | undefined,
+): VerificationState {
+  if (!user) return 'pending_payment';
+  if (hasDashboardAccess(user)) return 'approved';
+  const accountStatus = getSimpleAccountStatus(user);
+  const paymentStatus = getPaymentStatus(user);
+  if (accountStatus === 'suspended') return 'suspended';
+  if (accountStatus === 'rejected') return 'rejected';
+  if (paymentStatus === 'pending_verification') return 'under_review';
+  if (accountStatus === 'pending' && paymentStatus === 'verified') return 'under_review';
+  return 'pending_payment';
+}
+
 export interface UserAccount {
   uid: string;
   fullName: string;
@@ -243,6 +276,7 @@ export interface UserAccount {
   status: AccountStatus;
   account_status?: SimpleAccountStatus;
   payment_status?: PaymentStatus;
+  verification_state?: VerificationState;
   dashboard_access?: boolean;
   isVerified: boolean;
   walletBalance: number;

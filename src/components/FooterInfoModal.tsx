@@ -87,10 +87,10 @@ export function FooterInfoModal({ page, onClose, onOpenSupportCenter }: FooterIn
           {page === 'about' && (
             <>
               <p>
-                BlueWhale Markethub is a verified account marketplace where individuals, businesses, and corporate teams purchase ready-to-use Personal, Business, and Corporate accounts starting from $100 USD upward based on account tier and country.
+                BlueWhale Markethub is a global freight, shipping, and supply chain logistics platform enabling commercial teams to coordinate ocean freight, air cargo, ground delivery, and customs clearance across major international trade lanes.
               </p>
               <p>
-                Supporting 14 primary jurisdictions, our platform provides verified accounts across UPS, FedEx, USPS, Royal Mail, ShipStation, EasyPost, EasyShip, and Stamps.com through a unified crypto-funded wallet.
+                Operating across 14 primary trade jurisdictions and 8 carrier networks, our portal is protected by manual account verification to safeguard every shipment, carrier integration, and partner organization.
               </p>
             </>
           )}

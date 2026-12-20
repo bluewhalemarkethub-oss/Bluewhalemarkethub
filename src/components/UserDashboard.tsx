@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import {
   LayoutDashboard,
@@ -42,6 +42,7 @@ import {
 } from '../data/shippingCatalog';
 import { apiRequest } from '../lib/apiClient';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { useLanguage } from '../lib/i18n';
 import { downloadOrderInvoice, downloadTransactionReceipt } from '../lib/invoiceGenerator';
 import { mapFirestoreSupportMessage } from '../services/firestoreMarketplace';
 import { QrCodeCanvas } from './QrCodeCanvas';
@@ -181,17 +182,103 @@ export function UserDashboard({
   onCreateTicket,
   onSendTicketMessage,
 }: UserDashboardProps) {
+  const { lang, t } = useLanguage();
   const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
   const [txFilter, setTxFilter] = useState<TxFilter>('all');
   const [txSearch, setTxSearch] = useState('');
   const [previewDeposit, setPreviewDeposit] = useState<DepositRecord | null>(null);
   const [depositStatusFilter, setDepositStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('All');
   const [refreshingWallet, setRefreshingWallet] = useState(false);
+  const [copiedWalletCode, setCopiedWalletCode] = useState<string | null>(null);
   const [alertBusyId, setAlertBusyId] = useState<string | null>(null);
   const [trackOrderInput, setTrackOrderInput] = useState('');
   const [selectedTrackOrderId, setSelectedTrackOrderId] = useState<string>(() => orders[0]?.id || '');
   const [trackLookupError, setTrackLookupError] = useState('');
   const [copiedTrackId, setCopiedTrackId] = useState(false);
+  const [activityFilter, setActivityFilter] = useState<'all' | 'login' | 'purchase' | 'support'>('all');
+
+  const userOrders = useMemo(
+    () => orders.filter((o) => !o.userId || o.userId === user.uid),
+    [orders, user.uid],
+  );
+
+  const recentActivityFeed = useMemo(() => {
+    type ActivityCategory = 'login' | 'purchase' | 'support';
+    interface ActivityFeedItem {
+      id: string;
+      category: ActivityCategory;
+      timestamp: string;
+      timeMs: number;
+      title: string;
+      detail: string;
+      amount?: string;
+      status?: string;
+      badge?: string;
+      targetTab: DashboardTab;
+      ticketId?: string;
+    }
+
+    const items: ActivityFeedItem[] = [];
+
+    for (const log of loginLogs) {
+      if (log.userId && log.userId !== user.uid) continue;
+      const ms = Date.parse(log.createdAt) || 0;
+      items.push({
+        id: `login-${log.id}`,
+        category: 'login',
+        timestamp: log.createdAt,
+        timeMs: ms,
+        title: `${t.activity.loginPrefix} (${log.authMethod || 'Email'})`,
+        detail: `${log.deviceLabel || 'Browser'} · ${log.ipAddress || '—'}`,
+        badge: log.authMethod || 'Auth',
+        targetTab: 'security',
+      });
+    }
+
+    for (const ord of userOrders) {
+      const ts = ord.createdAt;
+      const ms = Date.parse(ts) || 0;
+      items.push({
+        id: `purchase-${ord.id}`,
+        category: 'purchase',
+        timestamp: ts,
+        timeMs: ms,
+        title: `${t.activity.purchasePrefix} ${ord.serviceName}`,
+        detail: `${ord.accountType || 'Personal'} · ${ord.country} · ${ord.trackingCode}`,
+        amount: `-$${ord.price.toFixed(2)}`,
+        status: ord.status,
+        targetTab: 'orders',
+      });
+    }
+
+    for (const ticket of supportTickets) {
+      if (ticket.userId && ticket.userId !== user.uid) continue;
+      const ts = ticket.updatedAt || ticket.createdAt;
+      const ms = Date.parse(ts) || 0;
+      items.push({
+        id: `support-${ticket.id}`,
+        category: 'support',
+        timestamp: ts,
+        timeMs: ms,
+        title: `${t.activity.supportPrefix} ${ticket.subject}`,
+        detail: ticket.lastMessage || ticket.category,
+        status: ticket.status,
+        targetTab: 'support',
+        ticketId: ticket.id,
+      });
+    }
+
+    items.sort((a, b) => b.timeMs - a.timeMs);
+    return items;
+  }, [loginLogs, userOrders, supportTickets, user.uid, t.activity]);
+
+  const visibleActivityFeed = useMemo(() => {
+    const filtered =
+      activityFilter === 'all'
+        ? recentActivityFeed
+        : recentActivityFeed.filter((item) => item.category === activityFilter);
+    return filtered.slice(0, 10);
+  }, [recentActivityFeed, activityFilter]);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -466,21 +553,21 @@ export function UserDashboard({
   }
 
   const menuItems: { id: DashboardTab; label: string; icon: React.ReactNode; count?: number }[] = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
-    { id: 'wallet', label: 'Wallet', icon: <Wallet className="w-4 h-4" /> },
-    { id: 'transactions', label: 'Transactions', icon: <ArrowUpRight className="w-4 h-4" />, count: transactions.length },
-    { id: 'orders', label: 'Orders', icon: <Package className="w-4 h-4" />, count: orders.length },
-    { id: 'track', label: 'Track Order', icon: <MapPin className="w-4 h-4" /> },
+    { id: 'dashboard', label: t.dashboardTabs.dashboard, icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'wallet', label: t.dashboardTabs.wallet, icon: <Wallet className="w-4 h-4" /> },
+    { id: 'transactions', label: t.dashboardTabs.transactions, icon: <ArrowUpRight className="w-4 h-4" />, count: transactions.length },
+    { id: 'orders', label: t.dashboardTabs.orders, icon: <Package className="w-4 h-4" />, count: orders.length },
+    { id: 'track', label: t.dashboardTabs.track, icon: <MapPin className="w-4 h-4" /> },
     {
       id: 'alerts',
-      label: 'Price Alerts',
+      label: t.dashboardTabs.alerts,
       icon: <Bell className="w-4 h-4" />,
       count: priceAlerts.filter((a) => a.status !== 'Cancelled').length,
     },
-    { id: 'loyalty', label: 'Loyalty Rewards', icon: <Award className="w-4 h-4" /> },
-    { id: 'support', label: 'Support Tickets', icon: <MessageSquare className="w-4 h-4" />, count: supportTickets.length },
-    { id: 'security', label: 'Security', icon: <ShieldCheck className="w-4 h-4" /> },
-    { id: 'profile', label: 'Profile Settings', icon: <UserCog className="w-4 h-4" /> },
+    { id: 'loyalty', label: lang === 'es' ? 'Recompensas' : 'Loyalty Rewards', icon: <Award className="w-4 h-4" /> },
+    { id: 'support', label: t.dashboardTabs.support, icon: <MessageSquare className="w-4 h-4" />, count: supportTickets.length },
+    { id: 'security', label: t.dashboardTabs.security, icon: <ShieldCheck className="w-4 h-4" /> },
+    { id: 'profile', label: t.dashboardTabs.profile, icon: <UserCog className="w-4 h-4" /> },
   ];
 
   return (
@@ -593,7 +680,7 @@ export function UserDashboard({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Deposit Funds</span>
+                <span>{t.hero.depositFunds}</span>
               </button>
             </div>
           </div>
@@ -807,6 +894,128 @@ export function UserDashboard({
                 </div>
               </div>
 
+              {/* Recent Activity Chronological Feed */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                        {t.activity.title}
+                      </h2>
+                      <span className="text-xs font-mono tabular-nums text-slate-500">
+                        ({recentActivityFeed.length} {t.activity.eventsLabel})
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {t.activity.subtitle}
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg self-start sm:self-auto">
+                    {(
+                      [
+                        { id: 'all', label: t.activity.filterAll },
+                        { id: 'login', label: t.activity.filterLogins },
+                        { id: 'purchase', label: t.activity.filterPurchases },
+                        { id: 'support', label: t.activity.filterSupport },
+                      ] as const
+                    ).map((filterOpt) => {
+                      const active = activityFilter === filterOpt.id;
+                      return (
+                        <button
+                          key={filterOpt.id}
+                          type="button"
+                          onClick={() => setActivityFilter(filterOpt.id)}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                            active
+                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {filterOpt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {visibleActivityFeed.length === 0 ? (
+                  <div className="p-6 text-sm text-slate-500">
+                    {activityFilter === 'all' ? t.activity.emptyAll : t.activity.emptyFiltered}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {visibleActivityFeed.map((item) => {
+                      const iconBoxClass =
+                        item.category === 'login'
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                          : item.category === 'purchase'
+                            ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400'
+                            : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400';
+                      const iconEl =
+                        item.category === 'login' ? (
+                          <KeyRound className="w-4 h-4" />
+                        ) : item.category === 'purchase' ? (
+                          <Package className="w-4 h-4" />
+                        ) : (
+                          <MessageSquare className="w-4 h-4" />
+                        );
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            if (item.ticketId) {
+                              setSelectedTicketId(item.ticketId);
+                            }
+                            setActiveTab(item.targetTab);
+                          }}
+                          className="w-full text-left px-5 py-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start sm:items-center justify-between gap-4 cursor-pointer"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 sm:mt-0 ${iconBoxClass}`}
+                            >
+                              {iconEl}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                                {item.title}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                {item.detail}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500 mt-1 sm:hidden">
+                                {item.timestamp && !Number.isNaN(Date.parse(item.timestamp))
+                                  ? new Date(item.timestamp).toLocaleString()
+                                  : '—'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0 flex flex-col items-end gap-1">
+                            {item.amount ? (
+                              <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                                {item.amount}
+                              </div>
+                            ) : item.badge ? (
+                              <span className="px-2 py-0.5 text-[11px] font-medium rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                                {item.badge}
+                              </span>
+                            ) : null}
+                            {item.status && <StatusLabel status={item.status} />}
+                            <span className="hidden sm:inline text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                              {item.timestamp && !Number.isNaN(Date.parse(item.timestamp))
+                                ? new Date(item.timestamp).toLocaleString()
+                                : '—'}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* Notifications & Support Messages */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -941,19 +1150,63 @@ export function UserDashboard({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {CRYPTO_WALLETS.map((w) => (
-                  <div
-                    key={w.code}
-                    className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5"
-                  >
-                    <div className="text-xs font-semibold text-slate-900 dark:text-white">{w.name}</div>
-                    <div className="text-[11px] text-slate-500">{w.networkLabel}</div>
-                    <code className="block p-2 rounded bg-slate-50 dark:bg-slate-950 font-mono text-xs break-all text-slate-800 dark:text-slate-200">
-                      {w.address}
-                    </code>
-                  </div>
-                ))}
+              <div className="space-y-3">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                    {t.payment.walletAddressesHeading}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {t.payment.walletAddressesSubheading}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {CRYPTO_WALLETS.map((w) => {
+                    const isCopied = copiedWalletCode === w.code;
+                    return (
+                      <div
+                        key={w.code}
+                        className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div className="flex-1 min-w-0 space-y-2">
+                          <div>
+                            <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                              {w.name}
+                            </div>
+                            <div className="text-[11px] text-slate-500">{w.networkLabel}</div>
+                          </div>
+                          <code className="block p-2 rounded bg-slate-50 dark:bg-slate-950 font-mono text-xs break-all text-slate-800 dark:text-slate-200 border border-slate-100 dark:border-slate-800">
+                            {w.address}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(w.address).then(() => {
+                                setCopiedWalletCode(w.code);
+                                setTimeout(() => setCopiedWalletCode(null), 1600);
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer"
+                          >
+                            {isCopied ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isCopied ? t.payment.copied : t.payment.copy}</span>
+                          </button>
+                        </div>
+                        <div className="flex justify-center shrink-0">
+                          <QrCodeCanvas
+                            value={w.address}
+                            size={104}
+                            label={`${w.name} QR Code`}
+                            caption={t.payment.scanQrLabel}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Deposit History & Uploaded Receipts */}
@@ -1244,7 +1497,7 @@ export function UserDashboard({
 
           {activeTab === 'orders' && (
             <div className="space-y-6">
-              <OrderVolumeChart orders={orders} />
+              <OrderVolumeChart orders={userOrders} />
 
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">

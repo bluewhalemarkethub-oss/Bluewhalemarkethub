@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
+  inMemoryPersistence,
   setPersistence,
   signInWithPopup,
   signOut,
@@ -24,7 +25,15 @@ import {
   Trash2,
 } from 'lucide-react';
 import { auth, googleProvider } from '../lib/firebase';
+import {
+  getRememberedAccounts,
+  getRememberedAuthHint,
+  removeRememberedAccount,
+  saveRememberedAuthHint,
+  type RememberedAuthHint,
+} from '../lib/authMemory';
 import { ApiRequestError, apiRequest } from '../lib/apiClient';
+import { useLanguage } from '../lib/i18n';
 import { CRYPTO_WALLETS, SUPPORTED_COUNTRIES, type CryptoCurrencyCode } from '../data/shippingCatalog';
 import { submitFirebaseRegistrationPayment } from '../services/firestoreMarketplace';
 import { QrCodeCanvas } from './QrCodeCanvas';
@@ -75,11 +84,14 @@ export function AuthModal({
   onJwtSuccess,
   onGoogleSuccess,
 }: AuthModalProps) {
+  const { t } = useLanguage();
   const [tab, setTab] = useState<AuthTab>(initialTab);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [infoBanner, setInfoBanner] = useState('');
   const [registrationSuccessEmail, setRegistrationSuccessEmail] = useState('');
+  const [rememberedAccount, setRememberedAccount] = useState<RememberedAuthHint | null>(null);
+  const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAuthHint[]>([]);
 
   // Login fields
   const [loginEmail, setLoginEmail] = useState('');
@@ -87,6 +99,7 @@ export function AuthModal({
   const [rememberMe, setRememberMe] = useState(true);
   const [needs2FA, setNeeds2FA] = useState(false);
   const [twoFactorCode, setTwoFactorCode] = useState('');
+  const loginPasswordInputRef = useRef<HTMLInputElement | null>(null);
 
   // Registration fields
   const [firstName, setFirstName] = useState('');
@@ -115,6 +128,15 @@ export function AuthModal({
   const [regProcessingFile, setRegProcessingFile] = useState(false);
   const [regCopiedAddr, setRegCopiedAddr] = useState(false);
   const [regSubmittedPaymentStatus, setRegSubmittedPaymentStatus] = useState<string>('pending_verification');
+  const [loginUnderReviewSummary, setLoginUnderReviewSummary] = useState<{
+    email: string;
+    fullName?: string;
+    username?: string;
+    registrationCrypto?: string;
+    registrationFeeAmount?: number;
+    registrationTxId?: string;
+    registrationSubmittedAt?: string;
+  } | null>(null);
   const [loginPaymentPromptToken, setLoginPaymentPromptToken] = useState<string | null>(null);
   const regFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -129,15 +151,28 @@ export function AuthModal({
   const [resetSent, setResetSent] = useState(false);
   const [resetCode, setResetCode] = useState('');
   const [newResetPassword, setNewResetPassword] = useState('');
-  const [previewResetCode, setPreviewResetCode] = useState('');
+  const [confirmResetPassword, setConfirmResetPassword] = useState('');
 
   useEffect(() => {
     if (isOpen) {
+      const savedList = getRememberedAccounts();
+      const savedHint = savedList[0] || getRememberedAuthHint();
+      setRememberedAccounts(savedList);
+      setRememberedAccount(savedHint);
+      if (savedHint?.email) {
+        setLoginEmail((prev) => prev || savedHint.email);
+      }
       setTab(initialTab);
       setError(initialMessage || '');
       setInfoBanner('');
       setNeeds2FA(false);
+      setResetSent(false);
+      setResetCode('');
+      setNewResetPassword('');
+      setConfirmResetPassword('');
+      setForgotEmail('');
       setLoginPaymentPromptToken(null);
+      setLoginUnderReviewSummary(null);
       setRegPaymentToken(null);
       setRegPaymentUser(null);
       setRegTxId('');
@@ -159,24 +194,81 @@ export function AuthModal({
     onClose();
   }
 
+  async function applyFirebaseAuthPersistence(remember: boolean) {
+    const preferred = remember ? browserLocalPersistence : browserSessionPersistence;
+    try {
+      await setPersistence(auth, preferred);
+    } catch {
+      try {
+        await setPersistence(auth, browserSessionPersistence);
+      } catch {
+        try {
+          await setPersistence(auth, inMemoryPersistence);
+        } catch {
+          // Proceed with Firebase default persistence
+        }
+      }
+    }
+  }
+
+  function formatGoogleAuthError(err: unknown): string {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return 'Google sign-in popup was closed before completing. Please try again.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return 'This domain is not authorized for Google Sign-In in Firebase Authentication. Please sign in with email or contact support.';
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return 'Google Sign-In is currently not enabled on this project.';
+    }
+    if (code === 'auth/network-request-failed') {
+      return 'Network error while contacting Google Sign-In. Check your internet connection and try again.';
+    }
+    if (code === 'auth/account-exists-with-different-credential') {
+      return 'An account already exists with this email using a different sign-in method.';
+    }
+    return err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+  }
+
   async function handleGoogleAuth() {
+    if (loading) return;
     setError('');
     setInfoBanner('');
     setLoading(true);
     try {
-      await setPersistence(
-        auth,
-        rememberMe ? browserLocalPersistence : browserSessionPersistence,
-      );
+      await applyFirebaseAuthPersistence(rememberMe);
       const result = await signInWithPopup(auth, googleProvider);
-      const displayName = result.user.displayName || 'BlueWhale Member';
-      const fallbackUser = (result.user.email || 'member').split('@')[0].replace(/[^a-zA-Z0-9_.-]/g, '');
+      const displayName = (result.user.displayName || '').trim() || 'BlueWhale Member';
+      const rawFallback = (result.user.email || 'member')
+        .split('@')[0]
+        .replace(/[^a-zA-Z0-9_.-]/g, '');
+      const fallbackUser =
+        rawFallback.length >= 2 ? rawFallback : `bw_${result.user.uid.slice(0, 8)}`;
       const typedName = `${firstName} ${lastName}`.trim();
+      const chosenName = typedName || displayName;
+      const chosenEmail = (result.user.email || '').trim();
+      if (chosenEmail) {
+        setLoginEmail(chosenEmail);
+        saveRememberedAuthHint({
+          email: chosenEmail,
+          fullName: chosenName,
+          authProvider: 'google',
+        });
+        setRememberedAccounts(getRememberedAccounts());
+        setRememberedAccount(getRememberedAuthHint());
+      }
       const profile = await onGoogleSuccess({
-        fullName: typedName || displayName,
-        username: username.trim() || fallbackUser,
+        fullName: chosenName,
+        username: username.trim().length >= 2 ? username.trim() : fallbackUser,
         country,
-        phoneNumber: phoneNumber.trim() || '+1-555-0100',
+        phoneNumber: phoneNumber.trim() || result.user.phoneNumber || '+1-555-0100',
       });
       if (profile && !hasDashboardAccess(profile)) {
         const acctStatus = getSimpleAccountStatus(profile);
@@ -196,12 +288,31 @@ export function AuthModal({
           return;
         }
         await signOut(auth).catch(() => {});
+        if (
+          acctStatus === 'pending' &&
+          (payStatus === 'pending_verification' || payStatus === 'verified')
+        ) {
+          setRegistrationSuccessEmail(profile.email);
+          setRegPaymentUser(profile);
+          setRegSubmittedPaymentStatus(payStatus);
+          setLoginUnderReviewSummary({
+            email: profile.email,
+            fullName: profile.fullName,
+            username: profile.username,
+            registrationCrypto: profile.registrationCrypto,
+            registrationFeeAmount: profile.registrationFeeAmount,
+            registrationTxId: profile.registrationTxId,
+            registrationSubmittedAt: profile.registrationSubmittedAt,
+          });
+          setTab('registration-pending');
+          return;
+        }
         setError(getActivationBlockedMessage(profile));
         return;
       }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.');
+      setError(formatGoogleAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -241,7 +352,7 @@ export function AuthModal({
           firstName,
           lastName,
           username,
-          email: regEmail,
+          email: regEmail.trim().toLowerCase(),
           phoneNumber,
           country,
           password: regPassword,
@@ -252,8 +363,16 @@ export function AuthModal({
       });
       if (res.requiresApproval || !res.token) {
         const fee = Number(res.registrationFeeUsd || REGISTRATION_FEE_USD);
-        setRegistrationSuccessEmail(regEmail.trim());
-        setLoginEmail(regEmail.trim());
+        const savedEmail = regEmail.trim().toLowerCase();
+        setRegistrationSuccessEmail(savedEmail);
+        setLoginEmail(savedEmail);
+        saveRememberedAuthHint({
+          email: savedEmail,
+          fullName: `${firstName} ${lastName}`.trim(),
+          authProvider: 'password',
+        });
+        setRememberedAccounts(getRememberedAccounts());
+        setRememberedAccount(getRememberedAuthHint());
         setRegPassword('');
         setConfirmPassword('');
         setHumanChecked(false);
@@ -266,8 +385,7 @@ export function AuthModal({
         if (res.registrationPaymentToken) {
           setTab('registration-payment');
         } else {
-          setRegSubmittedPaymentStatus(res.payment_status || 'unpaid');
-          setTab('registration-pending');
+          setError(t.registrationFlow.errSessionExpired);
         }
         return;
       }
@@ -296,7 +414,7 @@ export function AuthModal({
     } catch (err) {
       setRegReceiptUrl('');
       setRegReceiptName('');
-      setError(err instanceof Error ? err.message : 'Unable to process payment screenshot.');
+      setError(err instanceof Error ? err.message : t.registrationFlow.errProcessFile);
     } finally {
       setRegProcessingFile(false);
       if (regFileInputRef.current) regFileInputRef.current.value = '';
@@ -308,15 +426,15 @@ export function AuthModal({
     setError('');
     const numericAmt = Number(regPayAmount);
     if (Number.isNaN(numericAmt) || numericAmt < regFeeUsd) {
-      setError(`Minimum registration fee payment is $${regFeeUsd.toFixed(2)} USD.`);
+      setError(`${t.registrationFlow.errMinFeePrefix} $${regFeeUsd.toFixed(2)} USD.`);
       return;
     }
     if (regTxId.trim().length < 8) {
-      setError('Please enter a valid Transaction ID (TXID).');
+      setError(t.registrationFlow.errInvalidTxId);
       return;
     }
     if (!regReceiptUrl || !regReceiptName) {
-      setError('Please upload a payment screenshot before submitting.');
+      setError(t.registrationFlow.errScreenshotRequired);
       return;
     }
 
@@ -355,13 +473,13 @@ export function AuthModal({
         setRegSubmittedPaymentStatus(res.user.payment_status || 'pending_verification');
         setTab('registration-pending');
       } else {
-        throw new Error('Registration payment session expired. Please sign in again to submit proof.');
+        throw new Error(t.registrationFlow.errSessionExpired);
       }
       setRegTxId('');
       setRegReceiptUrl('');
       setRegReceiptName('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to submit registration payment.');
+      setError(err instanceof Error ? err.message : t.registrationFlow.errSubmitFailed);
     } finally {
       setLoading(false);
     }
@@ -401,7 +519,7 @@ export function AuthModal({
       }>('/api/auth/login', {
         method: 'POST',
         body: {
-          email: loginEmail,
+          email: loginEmail.trim().toLowerCase(),
           password: loginPassword,
           twoFactorCode: needs2FA ? twoFactorCode : undefined,
           rememberMe,
@@ -414,18 +532,84 @@ export function AuthModal({
         return;
       }
       if (res.token && res.user) {
+        saveRememberedAuthHint({
+          email: res.user.email || loginEmail.trim().toLowerCase(),
+          fullName: res.user.fullName,
+          authProvider: 'password',
+        });
+        setRememberedAccounts(getRememberedAccounts());
+        setRememberedAccount(getRememberedAuthHint());
         onJwtSuccess({ token: res.token, user: res.user });
         onClose();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed.');
-      if (err instanceof ApiRequestError && err.status === 403 && err.payload.canSubmitPayment) {
-        const payTok = err.payload.registrationPaymentToken;
-        if (typeof payTok === 'string' && payTok.length > 0) {
-          setLoginPaymentPromptToken(payTok);
-          setRegFeeUsd(Number(err.payload.registrationFeeUsd || REGISTRATION_FEE_USD));
+      if (err instanceof ApiRequestError && err.status === 403) {
+        const vState = String(err.payload.verification_state || '');
+        const payStatus = String(err.payload.payment_status || '');
+        if (
+          err.payload.underReview ||
+          vState === 'under_review' ||
+          payStatus === 'pending_verification'
+        ) {
+          const summary =
+            err.payload.reviewSummary && typeof err.payload.reviewSummary === 'object'
+              ? (err.payload.reviewSummary as {
+                  email?: string;
+                  fullName?: string;
+                  username?: string;
+                  registrationCrypto?: string;
+                  registrationFeeAmount?: number;
+                  registrationTxId?: string;
+                  registrationSubmittedAt?: string;
+                })
+              : null;
+          const reviewEmail = (summary?.email || loginEmail).trim().toLowerCase();
+          if (reviewEmail) {
+            saveRememberedAuthHint({
+              email: reviewEmail,
+              fullName: summary?.fullName,
+              authProvider: 'password',
+            });
+            setRememberedAccounts(getRememberedAccounts());
+            setRememberedAccount(getRememberedAuthHint());
+          }
+          setError('');
+          setInfoBanner('');
+          setLoginPassword('');
+          setRegistrationSuccessEmail(reviewEmail);
+          setRegSubmittedPaymentStatus(payStatus || 'pending_verification');
+          setLoginUnderReviewSummary({
+            email: reviewEmail,
+            fullName: summary?.fullName,
+            username: summary?.username,
+            registrationCrypto: summary?.registrationCrypto,
+            registrationFeeAmount: summary?.registrationFeeAmount,
+            registrationTxId: summary?.registrationTxId,
+            registrationSubmittedAt: summary?.registrationSubmittedAt,
+          });
+          setTab('registration-pending');
+          return;
         }
+        setError(err instanceof Error ? err.message : 'Sign-in failed.');
+        if (err.payload.canSubmitPayment) {
+          const pendingEmail = loginEmail.trim().toLowerCase();
+          if (pendingEmail) {
+            saveRememberedAuthHint({
+              email: pendingEmail,
+              authProvider: 'password',
+            });
+            setRememberedAccounts(getRememberedAccounts());
+            setRememberedAccount(getRememberedAuthHint());
+          }
+          const payTok = err.payload.registrationPaymentToken;
+          if (typeof payTok === 'string' && payTok.length > 0) {
+            setLoginPaymentPromptToken(payTok);
+            setRegFeeUsd(Number(err.payload.registrationFeeUsd || REGISTRATION_FEE_USD));
+          }
+        }
+        return;
       }
+      setError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
       setLoading(false);
     }
@@ -434,22 +618,26 @@ export function AuthModal({
   async function handleForgotSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setInfoBanner('');
+    const normalizedEmail = forgotEmail.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setError(t.auth.resetRequestError);
+      return;
+    }
     setLoading(true);
     try {
-      const res = await apiRequest<{
+      await apiRequest<{
         dispatched: boolean;
-        resetPreviewCode?: string;
+        message?: string;
       }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: { email: forgotEmail },
+        body: { email: normalizedEmail },
       });
+      setForgotEmail(normalizedEmail);
       setResetSent(true);
-      if (res.resetPreviewCode) {
-        setPreviewResetCode(res.resetPreviewCode);
-      }
-      setInfoBanner('Email dispatched with subject "Reset Your Password".');
+      setInfoBanner(t.auth.resetGenericConfirmation);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to process reset request.');
+      setError(err instanceof Error ? err.message : t.auth.resetRequestError);
     } finally {
       setLoading(false);
     }
@@ -458,22 +646,36 @@ export function AuthModal({
   async function handleResetConfirm(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    if (newResetPassword.length < 8) {
+      setError(t.auth.passwordMinLengthError);
+      return;
+    }
+    if (newResetPassword !== confirmResetPassword) {
+      setError(t.auth.passwordMismatchError);
+      return;
+    }
+    const normalizedEmail = forgotEmail.trim().toLowerCase();
     setLoading(true);
     try {
       await apiRequest('/api/auth/reset-password', {
         method: 'POST',
         body: {
-          email: forgotEmail,
-          code: resetCode,
+          email: normalizedEmail,
+          code: resetCode.trim(),
           newPassword: newResetPassword,
+          confirmPassword: confirmResetPassword,
         },
       });
       setResetSent(false);
+      setResetCode('');
+      setNewResetPassword('');
+      setConfirmResetPassword('');
       setTab('login');
-      setLoginEmail(forgotEmail);
-      setInfoBanner('Password updated. You can now sign in with your new password.');
+      setLoginEmail(normalizedEmail);
+      setLoginPassword('');
+      setInfoBanner(t.auth.passwordResetSuccess);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Password reset failed.');
+      setError(err instanceof Error ? err.message : t.auth.resetConfirmError);
     } finally {
       setLoading(false);
     }
@@ -481,32 +683,35 @@ export function AuthModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
-      <div className="relative w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 my-8">
+      <div className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-8 shadow-2xl">
         <button
           type="button"
           onClick={handleCloseModal}
           aria-label="Close authentication modal"
-          className="absolute top-5 right-5 p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          className="absolute top-4 right-4 sm:top-5 sm:right-5 p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
         >
           <X className="w-5 h-5" />
         </button>
 
         <div className="mb-6 pr-8">
           <h2 id="auth-modal-title" className="font-display text-2xl font-bold text-slate-900 dark:text-white">
-            {tab === 'login' && 'Sign in to BlueWhale Markethub'}
-            {tab === 'register' && 'Create your business account'}
-            {tab === 'forgot' && 'Reset your password'}
-            {tab === 'verify-email' && 'Verify your email address'}
-            {tab === 'registration-payment' && `Registration Fee: $${regFeeUsd} USD`}
-            {tab === 'registration-pending' && 'Registration Payment Submitted'}
+            {tab === 'login' && t.auth.signInTitle}
+            {tab === 'register' && t.auth.registerTitle}
+            {tab === 'forgot' && t.auth.forgotTitle}
+            {tab === 'verify-email' && t.auth.verifyTitle}
+            {tab === 'registration-payment' && `${t.auth.regPayTitlePrefix} $${regFeeUsd} USD`}
+            {tab === 'registration-pending' &&
+              (loginUnderReviewSummary
+                ? t.registrationFlow.underReviewTitle
+                : t.auth.regPendingTitle)}
           </h2>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-            Access verified Personal, Business, and Corporate accounts with crypto wallet funding.
+            {tab === 'forgot' ? t.auth.forgotSubtitle : t.auth.subtitle}
           </p>
         </div>
 
@@ -526,7 +731,7 @@ export function AuthModal({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                Sign In
+                {t.auth.signInTab}
               </button>
               <button
                 type="button"
@@ -541,15 +746,136 @@ export function AuthModal({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                Create Account
+                {t.auth.createAccountTab}
               </button>
             </div>
+
+            {tab === 'login' && (rememberedAccount || rememberedAccounts.length > 0) && (
+              <div className="mb-4 space-y-2">
+                {rememberedAccount && (
+                  <div className="p-3 rounded-xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginEmail(rememberedAccount.email);
+                        setError('');
+                        if (rememberedAccount.authProvider === 'password') {
+                          window.setTimeout(() => {
+                            loginPasswordInputRef.current?.focus();
+                          }, 0);
+                        }
+                      }}
+                      className="min-w-0 text-left flex-1 cursor-pointer"
+                    >
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-300">
+                        {t.auth.rememberedAccountLabel} ({rememberedAccount.authProvider === 'google' ? 'Google' : 'Email'})
+                      </div>
+                      <div className="text-xs font-medium text-slate-900 dark:text-white truncate">
+                        {rememberedAccount.fullName ? `${rememberedAccount.fullName} · ` : ''}
+                        {rememberedAccount.email}
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {rememberedAccount.authProvider === 'google' && (
+                        <button
+                          type="button"
+                          onClick={handleGoogleAuth}
+                          disabled={loading}
+                          className="px-2.5 py-1.5 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+                        >
+                          {t.auth.quickSignIn}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRememberedAccount(null);
+                          setLoginEmail('');
+                          setLoginPassword('');
+                        }}
+                        className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 underline cursor-pointer"
+                      >
+                        {t.auth.switchAccount}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`${t.auth.removeSavedAria}: ${rememberedAccount.email}`}
+                        onClick={() => {
+                          const updated = removeRememberedAccount(rememberedAccount.email);
+                          setRememberedAccounts(updated);
+                          const nextActive = updated[0] || null;
+                          setRememberedAccount(nextActive);
+                          if (!nextActive) {
+                            setLoginEmail('');
+                          } else {
+                            setLoginEmail(nextActive.email);
+                          }
+                        }}
+                        className="p-1 rounded text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-white/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {rememberedAccounts.length > (rememberedAccount ? 1 : 0) && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {t.auth.savedAccountsLabel}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {rememberedAccounts
+                        .filter((acc) => !rememberedAccount || acc.email !== rememberedAccount.email)
+                        .map((acc) => (
+                          <div
+                            key={acc.email}
+                            className="inline-flex items-center max-w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 overflow-hidden"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRememberedAccount(acc);
+                                setLoginEmail(acc.email);
+                                setError('');
+                                if (acc.authProvider === 'password') {
+                                  window.setTimeout(() => {
+                                    loginPasswordInputRef.current?.focus();
+                                  }, 0);
+                                }
+                              }}
+                              className="px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/70 truncate max-w-[200px] cursor-pointer"
+                              title={acc.email}
+                            >
+                              {acc.email}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`${t.auth.removeSavedAria}: ${acc.email}`}
+                              onClick={() => {
+                                const updated = removeRememberedAccount(acc.email);
+                                setRememberedAccounts(updated);
+                                if (rememberedAccount?.email === acc.email) {
+                                  setRememberedAccount(updated[0] || null);
+                                }
+                              }}
+                              className="px-1.5 py-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-700/70 border-l border-slate-200 dark:border-slate-700 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
               onClick={handleGoogleAuth}
               disabled={loading}
-              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-semibold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors"
+              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-semibold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
                 <path
@@ -569,7 +895,7 @@ export function AuthModal({
                   d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
                 />
               </svg>
-              <span>Continue with Google Cloud Auth</span>
+              <span>{loading ? t.auth.connectingGoogle : t.auth.continueWithGoogle}</span>
             </button>
 
             <div className="relative my-5">
@@ -578,7 +904,7 @@ export function AuthModal({
               </div>
               <div className="relative flex justify-center text-xs">
                 <span className="bg-white dark:bg-slate-900 px-3 text-slate-500">
-                  Or use email credentials
+                  {t.auth.orEmail}
                 </span>
               </div>
             </div>
@@ -602,7 +928,7 @@ export function AuthModal({
                 }}
                 className="w-full py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
               >
-                Submit ${regFeeUsd} USD Registration Payment Proof
+                {t.registrationFlow.continueToPaymentBtn} (${regFeeUsd} USD)
               </button>
             )}
           </div>
@@ -615,16 +941,22 @@ export function AuthModal({
         )}
 
         {tab === 'login' && (
-          <form onSubmit={handleLogin} className="space-y-4">
+          <form onSubmit={handleLogin} autoComplete="on" className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Email Address
+              <label
+                htmlFor="login-email"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+              >
+                {t.auth.emailLabel}
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
-                  type="text"
+                  id="login-email"
+                  name="email"
+                  type="email"
                   inputMode="email"
+                  autoComplete="username"
                   required
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
@@ -636,25 +968,37 @@ export function AuthModal({
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Password
+                <label
+                  htmlFor="login-password"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  {t.auth.passwordLabel}
                 </label>
                 <button
                   type="button"
                   onClick={() => {
+                    setForgotEmail('');
+                    setResetSent(false);
+                    setResetCode('');
+                    setNewResetPassword('');
+                    setConfirmResetPassword('');
                     setTab('forgot');
                     setError('');
                     setInfoBanner('');
                   }}
-                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                 >
-                  Forgot password?
+                  {t.auth.forgotPasswordLink}
                 </button>
               </div>
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
+                  ref={loginPasswordInputRef}
+                  id="login-password"
+                  name="password"
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={loginPassword}
                   onChange={(e) => setLoginPassword(e.target.value)}
@@ -664,7 +1008,7 @@ export function AuthModal({
               </div>
             </div>
 
-            <div className="flex items-center justify-between">
+            <div className="space-y-1.5">
               <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
@@ -672,19 +1016,29 @@ export function AuthModal({
                   onChange={(e) => setRememberMe(e.target.checked)}
                   className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                 />
-                <span>Remember me (stay signed in)</span>
+                <span>{t.auth.rememberMe}</span>
               </label>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                {t.auth.savedCredentialsHint}
+              </p>
             </div>
 
             {needs2FA && (
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                <label
+                  htmlFor="login-2fa"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                >
                   Two-Factor Authentication Code
                 </label>
                 <div className="relative">
                   <ShieldCheck className="w-4 h-4 text-blue-600 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="login-2fa"
+                    name="one-time-code"
                     type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
                     required
                     maxLength={6}
                     value={twoFactorCode}
@@ -701,23 +1055,29 @@ export function AuthModal({
               disabled={loading}
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors"
             >
-              <span>{loading ? 'Authenticating...' : needs2FA ? 'Verify & Sign In' : 'Sign In'}</span>
+              <span>{loading ? t.auth.authenticating : needs2FA ? 'Verify & Sign In' : t.auth.signInBtn}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
         )}
 
         {tab === 'register' && (
-          <form onSubmit={handleRegister} className="space-y-3">
+          <form onSubmit={handleRegister} autoComplete="on" className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-first-name"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   First Name
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="reg-first-name"
+                    name="given-name"
                     type="text"
+                    autoComplete="given-name"
                     required
                     value={firstName}
                     onChange={(e) => setFirstName(e.target.value)}
@@ -727,11 +1087,17 @@ export function AuthModal({
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-last-name"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Last Name
                 </label>
                 <input
+                  id="reg-last-name"
+                  name="family-name"
                   type="text"
+                  autoComplete="family-name"
                   required
                   value={lastName}
                   onChange={(e) => setLastName(e.target.value)}
@@ -743,11 +1109,17 @@ export function AuthModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-username"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Username
                 </label>
                 <input
+                  id="reg-username"
+                  name="username"
                   type="text"
+                  autoComplete="username"
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -756,13 +1128,19 @@ export function AuthModal({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-email"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Email
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="reg-email"
+                    name="email"
                     type="email"
+                    autoComplete="email"
                     required
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
@@ -775,13 +1153,19 @@ export function AuthModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-phone"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Phone Number
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="reg-phone"
+                    name="tel"
                     type="tel"
+                    autoComplete="tel"
                     required
                     value={phoneNumber}
                     onChange={(e) => setPhoneNumber(e.target.value)}
@@ -791,12 +1175,18 @@ export function AuthModal({
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-country"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Country
                 </label>
                 <div className="relative">
                   <Globe className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <select
+                    id="reg-country"
+                    name="country"
+                    autoComplete="country-name"
                     value={country}
                     onChange={(e) => setCountry(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
@@ -813,11 +1203,17 @@ export function AuthModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-password"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Password
                 </label>
                 <input
+                  id="reg-password"
+                  name="password"
                   type="password"
+                  autoComplete="new-password"
                   required
                   minLength={8}
                   value={regPassword}
@@ -827,11 +1223,17 @@ export function AuthModal({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label
+                  htmlFor="reg-confirm-password"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
                   Confirm Password
                 </label>
                 <input
+                  id="reg-confirm-password"
+                  name="confirm-password"
                   type="password"
+                  autoComplete="new-password"
                   required
                   minLength={8}
                   value={confirmPassword}
@@ -869,10 +1271,10 @@ export function AuthModal({
             </div>
 
             <div className="p-3 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200 space-y-1">
-              <div className="font-semibold">Registration Fee: ${REGISTRATION_FEE_USD} USD</div>
-              <div>
-                New accounts start with <strong>pending</strong> approval and <strong>unpaid</strong> payment status. Dashboard access activates once an administrator approves your account and verifies your registration payment.
+              <div className="font-semibold">
+                {t.registrationFlow.signupFeeNoticeTitle} ${REGISTRATION_FEE_USD} USD
               </div>
+              <div>{t.registrationFlow.signupFeeNoticeBody}</div>
             </div>
 
             <button
@@ -880,7 +1282,7 @@ export function AuthModal({
               disabled={loading}
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors"
             >
-              <span>{loading ? 'Creating Account...' : 'Create Account'}</span>
+              <span>{loading ? t.auth.creatingAccount : t.auth.createAccountBtn}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
@@ -888,48 +1290,79 @@ export function AuthModal({
 
         {tab === 'registration-payment' && (
           <form onSubmit={handleSubmitRegistrationPayment} className="space-y-4">
+            {/* 3-Step Registration Progress */}
+            <div className="grid grid-cols-3 gap-2 text-[11px] font-medium">
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">1. {t.registrationFlow.stepAccount}</span>
+              </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-500 text-blue-700 dark:text-blue-300 font-semibold">
+                <span className="w-4 h-4 rounded-full bg-blue-600 text-white inline-flex items-center justify-center text-[10px] shrink-0">
+                  2
+                </span>
+                <span className="truncate">{t.registrationFlow.stepPayment}</span>
+              </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-400">
+                <span className="w-4 h-4 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 inline-flex items-center justify-center text-[10px] shrink-0">
+                  3
+                </span>
+                <span className="truncate">{t.registrationFlow.stepReview}</span>
+              </div>
+            </div>
+
             <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1">
-              <div className="font-semibold">
-                Account Created · Registration Fee: ${regFeeUsd} USD
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">{t.registrationFlow.bannerTitle}</span>
+                <span className="font-mono font-bold text-amber-950 dark:text-amber-100 shrink-0">
+                  ${regFeeUsd}.00 USD
+                </span>
               </div>
               <div>
-                Send <strong>${regFeeUsd}.00 USD</strong> to activate review, then submit your TXID and payment screenshot below. Your dashboard opens after admin approves your user account and verifies payment.
+                {t.registrationFlow.bannerBodyPrefix} <strong>${regFeeUsd}.00 USD</strong>{' '}
+                {t.registrationFlow.bannerBodySuffix}
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Select Cryptocurrency
+                {t.registrationFlow.selectCrypto}
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                 {CRYPTO_WALLETS.map((w) => {
                   const active = w.code === regCrypto;
                   return (
                     <button
                       key={w.code}
                       type="button"
-                      onClick={() => setRegCrypto(w.code)}
+                      onClick={() => {
+                        setRegCrypto(w.code);
+                        setRegCopiedAddr(false);
+                        setError('');
+                      }}
                       className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
                         active
                           ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
-                          : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
                       }`}
                     >
                       <div className="text-[11px] font-semibold truncate">{w.name}</div>
-                      <div className="text-[10px] text-slate-500">{w.symbol}</div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        {w.symbol}
+                      </div>
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center gap-3">
-              <div className="flex-1 min-w-0 w-full space-y-1.5">
-                <div className="text-[11px] font-medium text-slate-500">
-                  Official {activeRegWallet.networkLabel} Address
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center gap-3.5">
+              <div className="flex-1 min-w-0 w-full space-y-2">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {t.registrationFlow.officialAddressPrefix} {activeRegWallet.networkLabel}{' '}
+                  {t.registrationFlow.officialAddressSuffix}
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <code className="flex-1 px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100 break-all">
+                  <code className="flex-1 px-2.5 py-2 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 break-all">
                     {activeRegWallet.address}
                   </code>
                   <button
@@ -937,27 +1370,42 @@ export function AuthModal({
                     onClick={() => {
                       void navigator.clipboard.writeText(activeRegWallet.address).then(() => {
                         setRegCopiedAddr(true);
-                        setTimeout(() => setRegCopiedAddr(false), 1600);
+                        setTimeout(() => setRegCopiedAddr(false), 1800);
                       });
                     }}
-                    className="px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded inline-flex items-center gap-1 shrink-0"
+                    className="px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 shrink-0"
                   >
-                    {regCopiedAddr ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{regCopiedAddr ? 'Copied' : 'Copy'}</span>
+                    {regCopiedAddr ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{regCopiedAddr ? t.payment.copied : t.payment.copy}</span>
                   </button>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {t.payment.sendSummaryPrefix}{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    ${Number(regPayAmount) >= regFeeUsd ? Number(regPayAmount).toFixed(2) : regFeeUsd.toFixed(2)} USD
+                  </strong>{' '}
+                  {t.payment.viaWord}{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {activeRegWallet.networkLabel}
+                  </strong>
                 </div>
               </div>
               <QrCodeCanvas
                 value={activeRegWallet.address}
-                size={96}
+                size={112}
                 label={activeRegWallet.symbol}
+                caption={t.payment.scanQrLabel}
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Amount (USD)
+                  {t.registrationFlow.amountUsd}
                 </label>
                 <input
                   type="number"
@@ -966,12 +1414,12 @@ export function AuthModal({
                   required
                   value={regPayAmount}
                   onChange={(e) => setRegPayAmount(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
                 />
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Transaction ID (TXID)
+                  {t.registrationFlow.txIdLabel}
                 </label>
                 <input
                   type="text"
@@ -979,16 +1427,21 @@ export function AuthModal({
                   minLength={8}
                   value={regTxId}
                   onChange={(e) => setRegTxId(e.target.value)}
-                  placeholder="Paste blockchain TXID / hash"
+                  placeholder={t.registrationFlow.txIdPlaceholder}
                   className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Payment Screenshot (Required)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.registrationFlow.screenshotLabel}
+                </label>
+                <span className="text-[11px] text-slate-500">
+                  {t.registrationFlow.screenshotFormats}
+                </span>
+              </div>
               <input
                 ref={regFileInputRef}
                 id="modal-reg-screenshot"
@@ -1002,9 +1455,11 @@ export function AuthModal({
                   htmlFor="modal-reg-screenshot"
                   className="flex items-center justify-center gap-2 px-4 py-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-500 cursor-pointer text-xs text-slate-700 dark:text-slate-200"
                 >
-                  <Upload className="w-4 h-4 text-blue-600" />
+                  <Upload className="w-4 h-4 text-blue-600 shrink-0" />
                   <span>
-                    {regProcessingFile ? 'Processing screenshot...' : 'Upload payment receipt screenshot (PNG/JPG/WEBP/PDF)'}
+                    {regProcessingFile
+                      ? t.registrationFlow.screenshotProcessing
+                      : t.registrationFlow.screenshotUpload}
                   </span>
                 </label>
               ) : (
@@ -1015,9 +1470,14 @@ export function AuthModal({
                     ) : (
                       <img src={regReceiptUrl} alt="Receipt" className="w-9 h-9 rounded object-cover shrink-0" />
                     )}
-                    <span className="text-xs font-medium truncate text-slate-800 dark:text-slate-200">
-                      {regReceiptName}
-                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium truncate text-slate-800 dark:text-slate-200">
+                        {regReceiptName}
+                      </div>
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                        {t.registrationFlow.screenshotAttached}
+                      </div>
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -1033,13 +1493,17 @@ export function AuthModal({
               )}
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 pt-1">
               <button
                 type="submit"
-                disabled={loading || regProcessingFile || !regReceiptUrl}
+                disabled={loading || regProcessingFile}
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors"
               >
-                <span>{loading ? 'Submitting Payment Proof...' : 'Submit Payment Proof'}</span>
+                <span>
+                  {loading
+                    ? t.registrationFlow.submittingPaymentBtn
+                    : t.registrationFlow.submitPaymentBtn}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               <button
@@ -1047,7 +1511,7 @@ export function AuthModal({
                 onClick={handleCloseModal}
                 className="px-3.5 py-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
               >
-                Pay Later
+                {t.registrationFlow.payLater}
               </button>
             </div>
           </form>
@@ -1055,23 +1519,67 @@ export function AuthModal({
 
         {tab === 'registration-pending' && (
           <div className="space-y-5">
-            <div className="p-5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 space-y-3">
-              <div className="flex items-center gap-2.5 text-emerald-800 dark:text-emerald-200 font-display text-base font-bold">
-                <CheckCircle2 className="w-5 h-5 shrink-0" />
-                <span>Registration Payment Under Review</span>
+            {/* 3-Step Registration Progress */}
+            <div className="grid grid-cols-3 gap-2 text-[11px] font-medium">
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">1. {t.registrationFlow.stepAccount}</span>
+              </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">2. {t.registrationFlow.stepPayment}</span>
+              </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-400 dark:border-amber-700 text-amber-800 dark:text-amber-200 font-semibold">
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">3. {t.registrationFlow.stepReview}</span>
+              </div>
+            </div>
+
+            <div className="p-5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-3">
+              <div className="flex items-center gap-2.5 text-amber-800 dark:text-amber-200 font-display text-base font-bold">
+                <Clock className="w-5 h-5 shrink-0" />
+                <span>
+                  {loginUnderReviewSummary
+                    ? t.registrationFlow.underReviewTitle
+                    : t.registrationFlow.pendingTitle}
+                </span>
               </div>
               <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                Your payment is under review. Dashboard access will be activated after payment verification.
+                {loginUnderReviewSummary
+                  ? t.registrationFlow.underReviewBodyPrimary
+                  : t.registrationFlow.pendingBodyPrimary}
               </p>
               <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                Your account is awaiting administrator approval.
+                {loginUnderReviewSummary
+                  ? t.registrationFlow.underReviewBodySecondary
+                  : t.registrationFlow.pendingBodySecondary}
               </p>
               {registrationSuccessEmail && (
-                <div className="pt-2 border-t border-emerald-200/80 dark:border-emerald-800/80 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Email: <strong>{registrationSuccessEmail}</strong> · Account: <strong>{regPaymentUser?.account_status || 'pending'}</strong> · Payment: <strong>{regSubmittedPaymentStatus}</strong>
-                  </span>
+                <div className="pt-2.5 border-t border-amber-200/80 dark:border-amber-800/80 space-y-1.5 text-xs text-amber-900 dark:text-amber-200">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="font-medium">{t.registrationFlow.emailLabel}:</span>
+                    <strong>{registrationSuccessEmail}</strong>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span>
+                      {t.registrationFlow.statusAccountLabel}:{' '}
+                      <strong>
+                        {loginUnderReviewSummary ? 'under_review' : regPaymentUser?.account_status || 'pending'}
+                      </strong>
+                    </span>
+                    <span>
+                      {t.registrationFlow.statusPaymentLabel}:{' '}
+                      <strong>{regSubmittedPaymentStatus}</strong>
+                    </span>
+                  </div>
+                  {loginUnderReviewSummary?.registrationTxId && (
+                    <div className="font-mono text-[11px] break-all text-slate-700 dark:text-slate-300">
+                      {t.registrationFlow.submittedTxIdShort}: {loginUnderReviewSummary.registrationTxId}
+                      {loginUnderReviewSummary.registrationFeeAmount
+                        ? ` · $${Number(loginUnderReviewSummary.registrationFeeAmount).toFixed(2)} USD`
+                        : ''}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1082,11 +1590,12 @@ export function AuthModal({
                 onClick={() => {
                   setError('');
                   setInfoBanner('');
+                  setLoginUnderReviewSummary(null);
                   setTab('login');
                 }}
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
               >
-                <span>Back to Sign In</span>
+                <span>{t.auth.backToSignIn}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               <button
@@ -1094,7 +1603,7 @@ export function AuthModal({
                 onClick={handleCloseModal}
                 className="px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
               >
-                Close
+                {t.payment.close}
               </button>
             </div>
           </div>
@@ -1160,31 +1669,39 @@ export function AuthModal({
           <form onSubmit={handleForgotSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Registered Email Address
+                {t.auth.emailLabel}
               </label>
-              <input
-                type="email"
-                required
-                value={forgotEmail}
-                onChange={(e) => setForgotEmail(e.target.value)}
-                placeholder="you@company.com"
-                className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
-              />
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={forgotEmail}
+                  onChange={(e) => setForgotEmail(e.target.value)}
+                  placeholder={t.auth.forgotEmailPlaceholder}
+                  className="w-full pl-9 pr-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
+                className="flex-1 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
               >
-                {loading ? 'Sending...' : 'Send Reset Code'}
+                {loading ? t.auth.sendingResetBtn : t.auth.sendResetBtn}
               </button>
               <button
                 type="button"
-                onClick={() => setTab('login')}
-                className="px-4 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+                onClick={() => {
+                  setError('');
+                  setInfoBanner('');
+                  setTab('login');
+                }}
+                className="px-4 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
-                Back
+                {t.auth.backToSignIn}
               </button>
             </div>
           </form>
@@ -1192,50 +1709,108 @@ export function AuthModal({
 
         {tab === 'forgot' && resetSent && (
           <form onSubmit={handleResetConfirm} className="space-y-4">
-            {previewResetCode && (
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-700 dark:text-slate-200">
-                Reset Code: <strong>{previewResetCode}</strong>
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300">
+              <div className="font-semibold text-slate-900 dark:text-white mb-0.5">
+                {t.auth.resetConfirmationTitle}
               </div>
-            )}
+              <p className="leading-relaxed">{t.auth.resetGenericConfirmation}</p>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                6-Digit Reset Code
+                {t.auth.resetCodeLabel}
               </label>
               <input
                 type="text"
+                inputMode="numeric"
                 required
+                autoComplete="one-time-code"
                 value={resetCode}
                 onChange={(e) => setResetCode(e.target.value)}
-                placeholder="Enter reset code"
-                className="w-full px-3 py-2.5 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                placeholder={t.auth.resetCodePlaceholder}
+                className="w-full px-3 py-2.5 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                New Password
+                {t.auth.newPasswordLabel}
               </label>
               <input
                 type="password"
                 required
                 minLength={8}
+                autoComplete="new-password"
                 value={newResetPassword}
                 onChange={(e) => setNewResetPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
-                className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                placeholder={t.auth.newPasswordPlaceholder}
+                className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                {t.auth.confirmNewPasswordLabel}
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={confirmResetPassword}
+                onChange={(e) => setConfirmResetPassword(e.target.value)}
+                placeholder={t.auth.confirmNewPasswordPlaceholder}
+                className="w-full px-3 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                {t.auth.passwordStrengthHint}
+              </p>
+            </div>
+
             <button
               type="submit"
               disabled={loading}
-              className="w-full px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
+              className="w-full px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
             >
-              {loading ? 'Updating Password...' : 'Update Password'}
+              {loading ? t.auth.updatingPasswordBtn : t.auth.updatePasswordBtn}
             </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setResetSent(false);
+                  setResetCode('');
+                  setNewResetPassword('');
+                  setConfirmResetPassword('');
+                  setError('');
+                  setInfoBanner('');
+                }}
+                className="font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+              >
+                {t.auth.resendCodeBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setResetSent(false);
+                  setResetCode('');
+                  setNewResetPassword('');
+                  setConfirmResetPassword('');
+                  setError('');
+                  setInfoBanner('');
+                  setTab('login');
+                }}
+                className="font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline cursor-pointer"
+              >
+                {t.auth.backToSignIn}
+              </button>
+            </div>
           </form>
         )}
 
         <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
-          Need help signing in or verifying? Email{' '}
+          {t.auth.needHelp}{' '}
           <a
             href={`mailto:${SUPPORT_EMAIL}`}
             className="font-medium text-blue-600 dark:text-blue-400 hover:underline"

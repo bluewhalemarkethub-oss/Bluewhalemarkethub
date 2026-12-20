@@ -159,8 +159,8 @@ export function OrderVolumeChart({ orders }: OrderVolumeChartProps) {
         </div>
       </div>
 
-      <div className="h-64 w-full">
-        <ResponsiveContainer width="100%" height="100%">
+      <div className="h-64 w-full min-w-0">
+        <ResponsiveContainer width="100%" height={256} minWidth={0}>
           <BarChart data={series} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
             <CartesianGrid
               strokeDasharray="3 3"

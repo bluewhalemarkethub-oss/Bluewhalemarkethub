@@ -12,7 +12,7 @@ export const dirtyDozenPayloads = [
   },
   {
     name: '2. Unverified email admin spoof',
-    auth: { uid: 'attacker', token: { email: 'johnblessing9977@gmail.com', email_verified: false } },
+    auth: { uid: 'attacker', token: { email: 'bluewhalemarkethub@gmail.com', email_verified: false } },
     path: 'deposits/dep_001',
     operation: 'list',
     expected: 'PERMISSION_DENIED',
@@ -47,7 +47,7 @@ export const dirtyDozenPayloads = [
   },
   {
     name: '7. Terminal deposit tampering after approval',
-    auth: { uid: 'admin1', token: { email: 'johnblessing9977@gmail.com', email_verified: true } },
+    auth: { uid: 'admin1', token: { email: 'bluewhalemarkethub@gmail.com', email_verified: true } },
     path: 'deposits/dep_approved',
     payload: { status: 'Rejected' },
     expected: 'PERMISSION_DENIED',

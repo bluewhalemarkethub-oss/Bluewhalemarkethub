@@ -31,6 +31,7 @@ import {
 } from '../types/marketplace';
 import { QrCodeCanvas } from './QrCodeCanvas';
 import { mapCurrencyCodeToAssetTab, type InstructionAssetTab } from './PaymentInstructionsModal';
+import { useLanguage } from '../lib/i18n';
 
 interface RegistrationVerificationViewProps {
   user: UserAccount;
@@ -131,6 +132,7 @@ export function RegistrationVerificationView({
   onOpenPaymentGuide,
   onLogout,
 }: RegistrationVerificationViewProps) {
+  const { t } = useLanguage();
   const canonicalStatus = normalizeAccountStatus(user.status);
   const accountStatus = getSimpleAccountStatus(user);
   const paymentStatus = getPaymentStatus(user);
@@ -189,7 +191,7 @@ export function RegistrationVerificationView({
     } catch (err) {
       setReceiptDataUrl('');
       setReceiptFileName('');
-      setError(err instanceof Error ? err.message : 'Unable to process payment screenshot.');
+      setError(err instanceof Error ? err.message : t.registrationFlow.errProcessFile);
     } finally {
       setProcessingFile(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -201,15 +203,15 @@ export function RegistrationVerificationView({
     setError('');
     setSuccessMsg('');
     if (!isAmountValid) {
-      setError(`Minimum registration fee is $${REGISTRATION_FEE_USD.toFixed(2)} USD.`);
+      setError(`${t.registrationFlow.errMinFeePrefix} $${REGISTRATION_FEE_USD.toFixed(2)} USD.`);
       return;
     }
     if (txId.trim().length < 8) {
-      setError('Please enter a valid Transaction ID (TXID).');
+      setError(t.registrationFlow.errInvalidTxId);
       return;
     }
     if (!receiptDataUrl || !receiptFileName) {
-      setError('Please upload a payment screenshot before submitting.');
+      setError(t.registrationFlow.errScreenshotRequired);
       return;
     }
 
@@ -227,11 +229,9 @@ export function RegistrationVerificationView({
       setTxId('');
       setReceiptDataUrl('');
       setReceiptFileName('');
-      setSuccessMsg(
-        'Registration payment proof submitted. Your registration payment is currently awaiting administrator approval.',
-      );
+      setSuccessMsg(t.registrationFlow.pendingSuccessBanner);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to submit registration payment.');
+      setError(err instanceof Error ? err.message : t.registrationFlow.errSubmitFailed);
     } finally {
       setSubmitting(false);
     }
@@ -281,29 +281,29 @@ export function RegistrationVerificationView({
             </div>
             <div>
               <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Account Verification Gate · {user.fullName} (@{user.username})
+                {t.registrationFlow.accountGatePrefix} · {user.fullName} (@{user.username})
               </div>
               <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white mt-0.5">
                 {accountStatus === 'suspended'
-                  ? 'Account Suspended'
+                  ? t.registrationFlow.statusSuspendedTitle
                   : accountStatus === 'rejected'
-                    ? 'Registration Not Approved'
+                    ? t.registrationFlow.statusRejectedTitle
                     : paymentStatus === 'verified' && accountStatus !== 'approved'
-                      ? 'Payment Verified — Awaiting Account Approval'
-                      : paymentSubmitted
-                        ? 'Registration Payment Under Review'
-                        : `Registration Fee: $${REGISTRATION_FEE_USD} USD`}
+                      ? t.registrationFlow.statusVerifiedPendingTitle
+                      : paymentSubmitted && !showResubmitForm
+                        ? t.registrationFlow.pendingTitle
+                        : `${t.auth.regPayTitlePrefix} $${REGISTRATION_FEE_USD} USD`}
               </h1>
               <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
                 {accountStatus === 'suspended'
-                  ? 'Your account has been suspended. Contact support.'
+                  ? t.registrationFlow.statusSuspendedBody
                   : accountStatus === 'rejected'
-                    ? 'Your registration was not approved. Please contact support.'
-                    : paymentStatus === 'pending_verification'
-                      ? 'Your payment is under review. Dashboard access will be activated after payment verification.'
+                    ? t.registrationFlow.statusRejectedBody
+                    : paymentStatus === 'pending_verification' && !showResubmitForm
+                      ? t.registrationFlow.pendingBodyPrimary
                       : paymentStatus === 'verified'
-                        ? 'Your account is awaiting administrator approval.'
-                        : 'Registration fee payment is required before account activation.'}
+                        ? t.registrationFlow.pendingBodySecondary
+                        : t.registrationFlow.statusUnpaidBody}
               </p>
             </div>
           </div>
@@ -323,7 +323,7 @@ export function RegistrationVerificationView({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>Refresh Status</span>
+              <span>{t.registrationFlow.refreshStatus}</span>
             </button>
             <button
               type="button"
@@ -331,15 +331,51 @@ export function RegistrationVerificationView({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Log Out</span>
+              <span>{t.registrationFlow.logOut}</span>
             </button>
+          </div>
+        </div>
+
+        {/* 3-Step Registration Progress Strip */}
+        <div className="grid grid-cols-3 gap-2 text-xs font-medium">
+          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">1. {t.registrationFlow.stepAccount}</span>
+          </div>
+          <div
+            className={`flex items-center gap-2 px-3 py-2 rounded-lg border ${
+              shouldShowForm
+                ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-500 text-blue-700 dark:text-blue-300 font-semibold'
+                : paymentSubmitted || paymentStatus === 'verified'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
+            }`}
+          >
+            {paymentSubmitted && !shouldShowForm ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <span className="w-4 h-4 rounded-full bg-blue-600 text-white inline-flex items-center justify-center text-[10px] shrink-0">
+                2
+              </span>
+            )}
+            <span className="truncate">{t.registrationFlow.stepPayment}</span>
+          </div>
+          <div
+            className={`flex items-center gap-2 px-3 py-2 rounded-lg border ${
+              !shouldShowForm && (paymentSubmitted || paymentStatus === 'verified')
+                ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-400 dark:border-amber-700 text-amber-800 dark:text-amber-200 font-semibold'
+                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-400'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">3. {t.registrationFlow.stepReview}</span>
           </div>
         </div>
 
         {/* Account Status Summary Row */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
           <div>
-            <div className="text-slate-500">Account Status (account_status)</div>
+            <div className="text-slate-500">{t.registrationFlow.statusAccountLabel}</div>
             <div className="mt-0.5 font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
               {accountStatus === 'pending' && <Clock className="w-3.5 h-3.5 text-amber-600" />}
               {accountStatus === 'approved' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />}
@@ -350,15 +386,17 @@ export function RegistrationVerificationView({
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Payment Status (Registration Fee: ${REGISTRATION_FEE_USD} USD)</div>
+            <div className="text-slate-500">
+              {t.registrationFlow.statusPaymentLabel} (${REGISTRATION_FEE_USD} USD)
+            </div>
             <div className="mt-0.5 font-semibold text-slate-900 dark:text-white">
               {paymentStatus}
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Dashboard Access (dashboard_access)</div>
+            <div className="text-slate-500">{t.registrationFlow.statusAccessLabel}</div>
             <div className="mt-0.5 font-semibold text-amber-700 dark:text-amber-400">
-              {dashboardAccess ? 'Unlocked' : 'Locked Until Both Approved & Verified'}
+              {dashboardAccess ? t.registrationFlow.accessUnlocked : t.registrationFlow.accessLocked}
             </div>
           </div>
         </div>
@@ -389,10 +427,10 @@ export function RegistrationVerificationView({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                Payment Verification Submitted
+                {t.registrationFlow.submittedCardTitle}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Your registration payment is currently awaiting administrator approval. Once approved, your full member dashboard, marketplace, and transactions unlock automatically.
+                {t.registrationFlow.submittedCardDesc}
               </p>
             </div>
             <button
@@ -400,19 +438,19 @@ export function RegistrationVerificationView({
               onClick={() => setShowResubmitForm(true)}
               className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 self-start sm:self-center"
             >
-              Update Payment Proof
+              {t.registrationFlow.updatePaymentProof}
             </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
             <div>
-              <div className="text-slate-500">Cryptocurrency &amp; Amount</div>
+              <div className="text-slate-500">{t.registrationFlow.submittedCryptoAmount}</div>
               <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-white">
                 ${submittedAmount.toFixed(2)} USD ({submittedCrypto.replace('_', ' ')})
               </div>
             </div>
             <div className="md:col-span-2 min-w-0">
-              <div className="text-slate-500">Submitted Transaction ID (TXID)</div>
+              <div className="text-slate-500">{t.registrationFlow.submittedTxId}</div>
               <div className="mt-1 font-mono text-slate-900 dark:text-slate-100 break-all">
                 {submittedTxId}
               </div>
@@ -421,7 +459,9 @@ export function RegistrationVerificationView({
 
           {submittedScreenshot && !submittedScreenshot.startsWith('data:application/pdf') && (
             <div className="space-y-2">
-              <div className="text-xs font-medium text-slate-500">Uploaded Payment Screenshot</div>
+              <div className="text-xs font-medium text-slate-500">
+                {t.registrationFlow.submittedScreenshot}
+              </div>
               <img
                 src={submittedScreenshot}
                 alt="Submitted registration payment proof"
@@ -441,10 +481,11 @@ export function RegistrationVerificationView({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                Step-by-Step Registration Payment (Registration Fee: ${REGISTRATION_FEE_USD} USD)
+                {t.registrationFlow.stepByStepTitle} (${REGISTRATION_FEE_USD} USD)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Send the mandatory ${REGISTRATION_FEE_USD}.00 USD registration fee to the official BlueWhale Markethub address below, then upload your TXID and payment screenshot.
+                {t.registrationFlow.stepByStepDescPrefix} ${REGISTRATION_FEE_USD}.00 USD{' '}
+                {t.registrationFlow.stepByStepDescSuffix}
               </p>
             </div>
             <button
@@ -453,16 +494,16 @@ export function RegistrationVerificationView({
               className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>How to Buy &amp; Send Crypto</span>
+              <span>{t.registrationFlow.guideLink}</span>
             </button>
           </div>
 
           {/* 1. Cryptocurrency selector */}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-              1. Select Cryptocurrency Used
+              {t.registrationFlow.selectCrypto}
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
               {CRYPTO_WALLETS.map((w) => {
                 const active = w.code === selectedCrypto;
                 return (
@@ -471,6 +512,7 @@ export function RegistrationVerificationView({
                     type="button"
                     onClick={() => {
                       setSelectedCrypto(w.code);
+                      setCopiedAddr(false);
                       setError('');
                     }}
                     className={`px-3 py-2.5 rounded-lg border text-left transition-colors ${
@@ -493,12 +535,16 @@ export function RegistrationVerificationView({
           <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-5 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 items-center">
             <div className="space-y-3 min-w-0">
               <div className="text-xs text-slate-600 dark:text-slate-300">
-                Send exactly <strong>${isAmountValid ? numericAmount.toFixed(2) : `${REGISTRATION_FEE_USD}.00`} USD</strong> equivalent via{' '}
-                <strong>{activeWallet.networkLabel}</strong>:
+                {t.payment.sendSummaryPrefix}{' '}
+                <strong>
+                  ${isAmountValid ? numericAmount.toFixed(2) : `${REGISTRATION_FEE_USD}.00`} USD
+                </strong>{' '}
+                {t.payment.viaWord} <strong>{activeWallet.networkLabel}</strong>:
               </div>
               <div>
                 <div className="text-[11px] font-medium text-slate-500 mb-1">
-                  Official BlueWhale Registration Wallet Address
+                  {t.registrationFlow.officialAddressPrefix} {activeWallet.networkLabel}{' '}
+                  {t.registrationFlow.officialAddressSuffix}
                 </div>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 break-all">
@@ -510,14 +556,17 @@ export function RegistrationVerificationView({
                     className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 shrink-0"
                   >
                     {copiedAddr ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedAddr ? 'Copied' : 'Copy'}</span>
+                    <span>{copiedAddr ? t.payment.copied : t.payment.copy}</span>
                   </button>
                 </div>
               </div>
               <ol className="text-xs text-slate-500 dark:text-slate-400 space-y-1 list-decimal list-inside">
-                <li>Copy the wallet address or scan the QR code from your crypto wallet/exchange.</li>
-                <li>Transfer at least ${REGISTRATION_FEE_USD}.00 USD using the {activeWallet.networkLabel} network.</li>
-                <li>Copy your blockchain Transaction ID (TXID) and upload a clear payment screenshot below.</li>
+                <li>{t.registrationFlow.instructionCopyQr}</li>
+                <li>
+                  {t.registrationFlow.instructionTransferPrefix} ${REGISTRATION_FEE_USD}.00 USD{' '}
+                  {t.registrationFlow.instructionTransferSuffix} ({activeWallet.networkLabel})
+                </li>
+                <li>{t.registrationFlow.instructionSubmitProof}</li>
               </ol>
             </div>
 
@@ -526,6 +575,7 @@ export function RegistrationVerificationView({
                 value={activeWallet.address}
                 size={136}
                 label={`${activeWallet.name} Registration Fee`}
+                caption={t.payment.scanQrLabel}
               />
             </div>
           </div>
@@ -534,7 +584,7 @@ export function RegistrationVerificationView({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                2. Payment Amount (USD)
+                {t.registrationFlow.amountUsd}
               </label>
               <div className="relative">
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-500">
@@ -557,7 +607,7 @@ export function RegistrationVerificationView({
 
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                3. Transaction ID (TXID)
+                {t.registrationFlow.txIdLabel}
               </label>
               <input
                 type="text"
@@ -565,7 +615,7 @@ export function RegistrationVerificationView({
                 minLength={8}
                 value={txId}
                 onChange={(e) => setTxId(e.target.value)}
-                placeholder="Paste blockchain TXID / hash here"
+                placeholder={t.registrationFlow.txIdPlaceholder}
                 className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
               />
             </div>
@@ -575,9 +625,11 @@ export function RegistrationVerificationView({
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                4. Payment Screenshot (Required)
+                {t.registrationFlow.screenshotLabel}
               </label>
-              <span className="text-[11px] text-slate-500">PNG, JPG, WEBP, GIF or PDF</span>
+              <span className="text-[11px] text-slate-500">
+                {t.registrationFlow.screenshotFormats}
+              </span>
             </div>
 
             <input
@@ -599,8 +651,8 @@ export function RegistrationVerificationView({
                 </div>
                 <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
                   {processingFile
-                    ? 'Optimizing screenshot...'
-                    : 'Click to upload your registration payment screenshot'}
+                    ? t.registrationFlow.screenshotProcessing
+                    : t.registrationFlow.screenshotUpload}
                 </div>
               </label>
             ) : (
@@ -622,7 +674,7 @@ export function RegistrationVerificationView({
                       {receiptFileName}
                     </div>
                     <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                      Screenshot attached
+                      {t.registrationFlow.screenshotAttached}
                     </div>
                   </div>
                 </div>
@@ -653,15 +705,19 @@ export function RegistrationVerificationView({
                 onClick={() => setShowResubmitForm(false)}
                 className="px-4 py-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
               >
-                Cancel
+                {t.registrationFlow.cancel}
               </button>
             )}
             <button
               type="submit"
-              disabled={submitting || processingFile || !isAmountValid || !receiptDataUrl}
+              disabled={submitting || processingFile}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg"
             >
-              <span>{submitting ? 'Submitting Proof...' : 'Submit Registration Payment Proof'}</span>
+              <span>
+                {submitting
+                  ? t.registrationFlow.submittingPaymentBtn
+                  : t.registrationFlow.submitPaymentBtn}
+              </span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>

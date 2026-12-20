@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertCircle,
@@ -16,6 +16,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  Search,
   ShieldCheck,
   Star,
   Sun,
@@ -24,14 +25,14 @@ import {
   Verified,
   Wallet,
   X,
-  Zap,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './lib/firebase';
+import { saveRememberedAuthHint } from './lib/authMemory';
+import { useLanguage } from './lib/i18n';
 import { apiRequest, ensureCsrfToken } from './lib/apiClient';
 import {
   ACCOUNT_TIERS,
   COUNTRY_PRICE_MODIFIERS,
-  FAQ_ITEMS,
   getAccountPriceUsd,
   SHIPPING_SERVICES,
   SUPPORTED_COUNTRIES,
@@ -79,8 +80,7 @@ import {
 } from './services/firestoreMarketplace';
 import {
   ADMIN_EMAIL,
-  getAccountStatusLoginMessage,
-  getSimpleAccountStatus,
+  getActivationBlockedMessage,
   isExclusiveAdmin,
   isUserAccountApproved,
   REGISTRATION_FEE_USD,
@@ -116,6 +116,7 @@ import { FooterInfoModal, type FooterPageId } from './components/FooterInfoModal
 import { UserDashboard, type DashboardTab } from './components/UserDashboard';
 import { AdminDashboard } from './components/AdminDashboard';
 import { RegistrationVerificationView } from './components/RegistrationVerificationView';
+import { LogisticsHomepage } from './components/LogisticsHomepage';
 
 type ActiveView = 'marketplace' | 'dashboard' | 'admin';
 
@@ -157,40 +158,8 @@ const TESTIMONIALS = [
   },
 ];
 
-const HOW_IT_WORKS_STEPS = [
-  {
-    step: '01',
-    title: 'Register Account',
-    description:
-      'Create your BlueWhale profile with country preferences, phone verification, and anti-spam protection.',
-  },
-  {
-    step: '02',
-    title: 'Verify Email',
-    description:
-      'Confirm your email verification code and enable optional TOTP two-factor authentication.',
-  },
-  {
-    step: '03',
-    title: 'Fund Wallet',
-    description:
-      'Deposit $100 or more via Bitcoin, Ethereum, USDT ERC20, or USDT TRC20 using QR code and transaction hash verification.',
-  },
-  {
-    step: '04',
-    title: 'Choose Country & Tier',
-    description:
-      'Select your preferred country and Personal, Business, or Corporate account tier starting from $100 upward.',
-  },
-  {
-    step: '05',
-    title: 'Receive Verified Account',
-    description:
-      'Your wallet deducts transparently, an invoice is generated, and your verified account credentials activate.',
-  },
-];
-
 export default function App() {
+  const { lang, setLang, t } = useLanguage();
   // Theme state (Light / Dark)
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -214,6 +183,45 @@ export default function App() {
   const [dashboardTab, setDashboardTab] = useState<DashboardTab>('dashboard');
   const [announcementVisible, setAnnouncementVisible] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Close mobile drawer on Escape, auto-close on lg resize, and lock background scroll while open
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    const handleResize = () => {
+      if (window.innerWidth >= 1024) {
+        setMobileMenuOpen(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [mobileMenuOpen]);
+
+  const handleMobileAnchorClick = useCallback((sectionId: string) => {
+    setMobileMenuOpen(false);
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        const target = document.getElementById(sectionId);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 20);
+    });
+  }, []);
+
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialTab, setAuthInitialTab] = useState<'login' | 'register'>('login');
   const [authInitialMessage, setAuthInitialMessage] = useState<string>('');
@@ -227,10 +235,15 @@ export default function App() {
   const [alertModalInitialCountry, setAlertModalInitialCountry] = useState<SupportedCountry>('United States');
   const [footerPage, setFooterPage] = useState<FooterPageId | null>(null);
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
+  const [faqSearchQuery, setFaqSearchQuery] = useState('');
 
   // Marketplace Filters & Live Crypto Prices
   const [preferredCountry, setPreferredCountry] = useState<SupportedCountry>('United States');
-  const [selectedAccountType, setSelectedAccountType] = useState<AccountTier>('Personal');
+  const [selectedAccountType, setSelectedAccountType] = useState<AccountTier>('Business');
+  const [cardSelectedTiers, setCardSelectedTiers] = useState<
+    Record<string, 'Business' | 'Corporate'>
+  >({});
+  const [modalInitialTier, setModalInitialTier] = useState<AccountTier>('Business');
   const [quickBuyLoadingId, setQuickBuyLoadingId] = useState<string | null>(null);
   const [quickBuyResult, setQuickBuyResult] = useState<{
     providerName: string;
@@ -270,6 +283,21 @@ export default function App() {
   useEffect(() => {
     jwtTokenRef.current = jwtToken;
   }, [jwtToken]);
+
+  const authModalOpenRef = useRef(authModalOpen);
+  useEffect(() => {
+    authModalOpenRef.current = authModalOpen;
+  }, [authModalOpen]);
+
+  const securityCtxRef = useRef(securityCtx);
+  useEffect(() => {
+    securityCtxRef.current = securityCtx;
+  }, [securityCtx]);
+
+  const preferredCountryRef = useRef(preferredCountry);
+  useEffect(() => {
+    preferredCountryRef.current = preferredCountry;
+  }, [preferredCountry]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -408,30 +436,73 @@ export default function App() {
     [applyServicePricingList],
   );
 
+  const syncGoogleRecordWithServer = useCallback(
+    async (
+      fbUser: FirebaseUser,
+      extra?: {
+        fullName?: string;
+        username?: string;
+        country?: string;
+        phoneNumber?: string;
+      },
+    ) => {
+      try {
+        const idToken = await fbUser.getIdToken();
+        await apiRequest('/api/auth/google-sync', {
+          method: 'POST',
+          body: {
+            idToken,
+            fullName: extra?.fullName || fbUser.displayName || undefined,
+            username: extra?.username || undefined,
+            country: extra?.country || preferredCountryRef.current,
+            phoneNumber: extra?.phoneNumber || fbUser.phoneNumber || undefined,
+          },
+        });
+      } catch {
+        // Non-fatal best-effort sync to Express store
+      }
+    },
+    [],
+  );
+
   // Listen to Firebase Auth state & restore HttpOnly session cookie if signed out of Firebase
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
+        if (authModalOpenRef.current) {
+          setAuthReady(true);
+          return;
+        }
         try {
+          const ctx = securityCtxRef.current;
           const profile = await ensureFirebaseUserProfile({
             uid: fbUser.uid,
             email: fbUser.email || '',
             fullName: fbUser.displayName || 'BlueWhale Member',
             username: (fbUser.email || 'member').split('@')[0],
-            country: preferredCountry,
+            country: preferredCountryRef.current,
             phoneNumber: fbUser.phoneNumber || '+1-555-0100',
-            ipAddress: securityCtx.ipAddress,
-            userAgent: securityCtx.userAgent,
-            deviceLabel: securityCtx.deviceLabel,
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+            deviceLabel: ctx.deviceLabel,
+          });
+          void syncGoogleRecordWithServer(fbUser, {
+            fullName: profile.fullName,
+            username: profile.username,
+            country: profile.country,
+            phoneNumber: profile.phoneNumber,
+          });
+          saveRememberedAuthHint({
+            email: profile.email || fbUser.email || '',
+            fullName: profile.fullName,
+            authProvider: 'google',
           });
           if (!isUserAccountApproved(profile)) {
-            const blockedMsg = getAccountStatusLoginMessage(getSimpleAccountStatus(profile));
-            if (!authModalOpen) {
-              await signOut(auth).catch(() => {});
-              setCurrentUser(null);
-              setAdminAccessError(blockedMsg);
-              setActiveView('marketplace');
-            }
+            const blockedMsg = getActivationBlockedMessage(profile);
+            await signOut(auth).catch(() => {});
+            setCurrentUser(null);
+            setAdminAccessError(blockedMsg);
+            setActiveView('marketplace');
             return;
           }
           setAuthMode('firebase');
@@ -459,6 +530,11 @@ export default function App() {
             setJwtToken(restoredToken);
             setAuthMode('jwt');
             setCurrentUser(sessionRes.user);
+            saveRememberedAuthHint({
+              email: sessionRes.user.email,
+              fullName: sessionRes.user.fullName,
+              authProvider: 'password',
+            });
             await refreshJwtDashboard(restoredToken);
             return;
           }
@@ -485,8 +561,7 @@ export default function App() {
     });
 
     return () => unsub();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [securityCtx.ipAddress]);
+  }, [refreshJwtDashboard, syncGoogleRecordWithServer]);
 
   // Attach real-time Firestore listeners when authenticated via Firebase
   useEffect(() => {
@@ -508,7 +583,7 @@ export default function App() {
               phoneNumber: prev.phoneNumber,
             });
             if (!isUserAccountApproved(nextProfile)) {
-              const blockedMsg = getAccountStatusLoginMessage(getSimpleAccountStatus(nextProfile));
+              const blockedMsg = getActivationBlockedMessage(nextProfile);
               setAdminAccessError(blockedMsg);
               setActiveView('marketplace');
               void signOut(auth).catch(() => {});
@@ -754,6 +829,7 @@ export default function App() {
   }, [authMode, currentUser?.uid, priceAlerts, servicePricingMap]);
 
   const memberLocked = Boolean(currentUser && !isUserAccountApproved(currentUser));
+  const isApprovedMember = Boolean(currentUser && isUserAccountApproved(currentUser));
 
   const navigateToView = useCallback(
     (target: ActiveView) => {
@@ -770,7 +846,7 @@ export default function App() {
         }
         if (!isExclusiveAdmin(currentUser)) {
           setAdminAccessError(
-            `Access Denied: The administrator portal (/admin) is restricted exclusively to ${ADMIN_EMAIL}.`,
+            'Access Denied: Administrator privileges are required to view this page.',
           );
           setActiveView('marketplace');
           if (typeof window !== 'undefined' && window.location.pathname !== '/') {
@@ -798,7 +874,7 @@ export default function App() {
           return;
         }
         if (!isUserAccountApproved(currentUser)) {
-          const blockedMsg = getAccountStatusLoginMessage(getSimpleAccountStatus(currentUser));
+          const blockedMsg = getActivationBlockedMessage(currentUser);
           setAdminAccessError(blockedMsg);
           setActiveView('marketplace');
           if (typeof window !== 'undefined' && window.location.pathname !== '/') {
@@ -846,7 +922,7 @@ export default function App() {
         } else {
           setActiveView('marketplace');
           setAdminAccessError(
-            `Access Denied: The administrator portal (/admin) is restricted exclusively to ${ADMIN_EMAIL}.`,
+            'Access Denied: Administrator privileges are required to view this page.',
           );
           window.history.replaceState({}, '', '/');
         }
@@ -859,7 +935,7 @@ export default function App() {
           setAuthModalOpen(true);
         } else if (!isUserAccountApproved(currentUser)) {
           setActiveView('marketplace');
-          setAdminAccessError(getAccountStatusLoginMessage(getSimpleAccountStatus(currentUser)));
+          setAdminAccessError(getActivationBlockedMessage(currentUser));
           window.history.replaceState({}, '', '/');
         } else {
           setAdminAccessError('');
@@ -893,6 +969,17 @@ export default function App() {
     return SHIPPING_SERVICES.filter((svc) => svc.countries.includes(preferredCountry));
   }, [preferredCountry]);
 
+  const filteredFaqs = useMemo(() => {
+    const indexed = t.faq.items.map((item, idx) => ({ ...item, idx }));
+    const queryText = faqSearchQuery.trim().toLowerCase();
+    if (!queryText) return indexed;
+    return indexed.filter(
+      (item) =>
+        item.question.toLowerCase().includes(queryText) ||
+        item.answer.toLowerCase().includes(queryText),
+    );
+  }, [faqSearchQuery, t.faq.items]);
+
   async function handleSignOut() {
     if (authMode === 'firebase') {
       await signOut(auth);
@@ -922,7 +1009,7 @@ export default function App() {
       return;
     }
     if (!isUserAccountApproved(currentUser)) {
-      setAdminAccessError(getAccountStatusLoginMessage(getSimpleAccountStatus(currentUser)));
+      setAdminAccessError(getActivationBlockedMessage(currentUser));
       navigateToView('marketplace');
       return;
     }
@@ -937,7 +1024,7 @@ export default function App() {
       return;
     }
     if (!isUserAccountApproved(currentUser)) {
-      setAdminAccessError(getAccountStatusLoginMessage(getSimpleAccountStatus(currentUser)));
+      setAdminAccessError(getActivationBlockedMessage(currentUser));
       navigateToView('marketplace');
       return;
     }
@@ -1056,16 +1143,26 @@ export default function App() {
     throw new Error('Authentication session missing.');
   }
 
-  async function handleQuickBuy(service: ShippingServiceItem) {
-    if (memberLocked) return;
+  function getCardTier(serviceId: string): 'Business' | 'Corporate' {
+    return cardSelectedTiers[serviceId] ?? (selectedAccountType === 'Corporate' ? 'Corporate' : 'Business');
+  }
+
+  function openPurchaseForService(service: ShippingServiceItem, tier: AccountTier) {
+    setModalInitialTier(tier);
+    setSelectedService(service);
+  }
+
+  async function handleQuickBuy(service: ShippingServiceItem, tierOverride?: AccountTier) {
+    if (!isApprovedMember) return;
+    const resolvedTier = tierOverride ?? getCardTier(service.id);
     const activePrice = getAccountPriceUsd(
       service,
-      selectedAccountType,
+      resolvedTier,
       preferredCountry,
       servicePricingMap[service.id] || null,
     );
     if (!currentUser || currentUser.walletBalance < activePrice) {
-      setSelectedService(service);
+      openPurchaseForService(service, resolvedTier);
       return;
     }
 
@@ -1075,14 +1172,14 @@ export default function App() {
     try {
       const result = await handleConfirmPurchase({
         service,
-        accountType: selectedAccountType,
+        accountType: resolvedTier,
         country: preferredCountry,
         recipientName: currentUser.fullName || currentUser.username || 'Verified Account Holder',
         destinationCity: preferredCountry,
       });
       setQuickBuyResult({
         providerName: service.providerName,
-        accountType: selectedAccountType,
+        accountType: resolvedTier,
         country: preferredCountry,
         price: activePrice,
         trackingCode: result.trackingCode,
@@ -1101,7 +1198,7 @@ export default function App() {
     tier: AccountTier = selectedAccountType,
     country: SupportedCountry = preferredCountry,
   ) {
-    if (memberLocked) return;
+    if (!isApprovedMember) return;
     setAlertModalInitialTier(tier);
     setAlertModalInitialCountry(country);
     setAlertModalService(service);
@@ -1193,7 +1290,7 @@ export default function App() {
       setPreferredCountry(alert.country);
     }
     setActiveView('marketplace');
-    setSelectedService(svc);
+    openPurchaseForService(svc, alert.accountType);
   }
 
   const unreadPriceAlertNotifs = useMemo(
@@ -1221,21 +1318,61 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
-      {/* Top Navigation Bar — 3-Zone Contract */}
-      <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-950/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+      {/* Top Navigation Bar — Single-row 3-Zone Contract */}
+      <header className="sticky top-0 z-40 h-16 bg-white/95 dark:bg-slate-950/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-full flex items-center justify-between gap-3 lg:gap-8">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => navigateToView('marketplace')}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              if (!currentUser) {
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+                return;
+              }
+              navigateToView('marketplace');
+            }}
+            className="font-display text-[15px] sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer leading-none"
           >
             BlueWhale Markethub
           </button>
 
-          {/* Zone 2: Single-line text nav links (Hidden while non-approved member gate is active) */}
-          {!memberLocked ? (
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
+          {/* Zone 2: Inline single-line nav links (lg+ only; hidden below lg to avoid crowding) */}
+          {!currentUser ? (
+            <nav
+              aria-label="Primary navigation"
+              className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
+            >
+              <a
+                href="#logistics-services"
+                className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                {t.logistics.nav.services}
+              </a>
+              <a
+                href="#logistics-how-it-works"
+                className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                {t.logistics.nav.howItWorks}
+              </a>
+              <a
+                href="#logistics-coverage"
+                className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                {t.logistics.nav.coverage}
+              </a>
+              <a
+                href="#logistics-faq"
+                className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                {t.logistics.nav.faq}
+              </a>
+            </nav>
+          ) : isApprovedMember ? (
+            <nav
+              aria-label="Member navigation"
+              className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
+            >
               <button
                 type="button"
                 onClick={() => navigateToView('marketplace')}
@@ -1243,28 +1380,28 @@ export default function App() {
                   activeView === 'marketplace' ? 'text-blue-600 dark:text-blue-400 font-semibold' : ''
                 }`}
               >
-                Marketplace
+                {t.nav.marketplace}
               </button>
               <a
                 href="#providers"
                 onClick={() => navigateToView('marketplace')}
                 className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
               >
-                Providers
+                {t.nav.providers}
               </a>
               <a
                 href="#how-it-works"
                 onClick={() => navigateToView('marketplace')}
                 className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
               >
-                How It Works
+                {t.nav.howItWorks}
               </a>
               <button
                 type="button"
                 onClick={handleOpenDepositFlow}
                 className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Wallet
+                {t.nav.wallet}
               </button>
               <button
                 type="button"
@@ -1273,7 +1410,7 @@ export default function App() {
                   activeView === 'dashboard' ? 'text-blue-600 dark:text-blue-400 font-semibold' : ''
                 }`}
               >
-                Dashboard
+                {t.nav.dashboard}
               </button>
               {isExclusiveAdmin(currentUser) && (
                 <button
@@ -1283,30 +1420,59 @@ export default function App() {
                     activeView === 'admin' ? 'text-blue-600 dark:text-blue-400 font-semibold' : ''
                   }`}
                 >
-                  Admin
+                  {t.nav.admin}
                 </button>
               )}
             </nav>
           ) : (
-            <div className="hidden md:flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
-              <Lock className="w-3.5 h-3.5" />
-              <span>Account Approval Required ($5 Registration Verification)</span>
+            <div className="hidden lg:flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>{t.nav.approvalRequired}</span>
             </div>
           )}
 
-          {/* Zone 3: Theme Toggle + Primary Action */}
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Zone 3: Compact EN|ES + Hamburger below lg; full controls at lg+ */}
+          <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
+            <div
+              role="group"
+              aria-label="Language switch"
+              className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setLang('en')}
+                className={`px-2 py-1 text-[11px] font-semibold leading-none rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  lang === 'en'
+                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => setLang('es')}
+                className={`px-2 py-1 text-[11px] font-semibold leading-none rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  lang === 'es'
+                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                ES
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setDarkMode((prev) => !prev)}
               aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="hidden lg:inline-flex items-center justify-center p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
             {currentUser ? (
-              <div className="hidden sm:flex items-center gap-2">
+              <div className="hidden lg:flex items-center gap-2 shrink-0">
                 {!memberLocked && (
                   <button
                     type="button"
@@ -1321,115 +1487,309 @@ export default function App() {
                   onClick={handleSignOut}
                   className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Sign Out
+                  {t.nav.signOut}
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthInitialTab('register');
-                  setAuthModalOpen(true);
-                }}
-                className="hidden sm:inline-flex px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Get Started
-              </button>
+              <div className="hidden lg:flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthInitialMessage('');
+                    setAuthInitialTab('login');
+                    setAuthModalOpen(true);
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {t.logistics.nav.signIn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthInitialMessage('');
+                    setAuthInitialTab('register');
+                    setAuthModalOpen(true);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {t.logistics.nav.getStarted}
+                </button>
+              </div>
             )}
 
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label="Toggle navigation menu"
-              className="md:hidden p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-nav-drawer"
+              aria-label="Toggle navigation"
+              className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
           </div>
         </div>
+      </header>
 
-        {/* Mobile Drawer */}
-        {mobileMenuOpen && (
-          <div className="md:hidden border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 px-4 py-4 space-y-2">
-            {!memberLocked ? (
-              <>
+      {/* Slide-Over Mobile / Tablet Drawer (Outside header so backdrop-blur never traps position:fixed) */}
+      {mobileMenuOpen && (
+        <div
+          id="mobile-nav-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          className="fixed inset-0 z-50 lg:hidden flex justify-end"
+        >
+          {/* Backdrop click-to-close */}
+          <div
+            aria-hidden="true"
+            onClick={() => setMobileMenuOpen(false)}
+            className="absolute inset-0 bg-slate-950/55 backdrop-blur-xs"
+          />
+
+          {/* Scrollable Slide-Over Panel */}
+          <div className="relative w-full max-w-[320px] h-full bg-white dark:bg-slate-950 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+            {/* Drawer Header */}
+            <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+                BlueWhale Markethub
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation"
+                className="inline-flex items-center justify-center w-10 h-10 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Scrollable Links & Preferences */}
+            <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6">
+              <nav className="space-y-1">
+                {!currentUser ? (
+                  <>
+                    <a
+                      href="#logistics-services"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleMobileAnchorClick('logistics-services');
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+                    >
+                      <span>{t.logistics.nav.services}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </a>
+                    <a
+                      href="#logistics-how-it-works"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleMobileAnchorClick('logistics-how-it-works');
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+                    >
+                      <span>{t.logistics.nav.howItWorks}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </a>
+                    <a
+                      href="#logistics-coverage"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleMobileAnchorClick('logistics-coverage');
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+                    >
+                      <span>{t.logistics.nav.coverage}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </a>
+                    <a
+                      href="#logistics-faq"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleMobileAnchorClick('logistics-faq');
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+                    >
+                      <span>{t.logistics.nav.faq}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </a>
+                  </>
+                ) : isApprovedMember ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigateToView('marketplace');
+                        setMobileMenuOpen(false);
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                    >
+                      <span>{t.nav.marketplace}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        handleOpenDepositFlow();
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                    >
+                      <span>{t.nav.walletDeposit}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        openDashboard('dashboard');
+                      }}
+                      className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                    >
+                      <span>{t.nav.userDashboard}</span>
+                      <ArrowRight className="w-4 h-4 text-slate-400" />
+                    </button>
+                    {isExclusiveAdmin(currentUser) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToView('admin');
+                          setMobileMenuOpen(false);
+                        }}
+                        className="flex items-center justify-between w-full px-3.5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                      >
+                        <span>{t.nav.adminDashboard}</span>
+                        <ArrowRight className="w-4 h-4 text-slate-400" />
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-start gap-2.5 text-xs font-medium text-amber-800 dark:text-amber-300 leading-relaxed">
+                    <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{t.nav.gateActive}</span>
+                  </div>
+                )}
+              </nav>
+
+              {/* Drawer Language & Theme Controls */}
+              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {lang === 'es' ? 'Idioma' : 'Language'}
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Language switch"
+                    className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLang('en')}
+                      className={`px-3 py-1.5 text-xs font-semibold leading-none rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        lang === 'en'
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      EN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLang('es')}
+                      className={`px-3 py-1.5 text-xs font-semibold leading-none rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        lang === 'es'
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      ES
+                    </button>
+                  </div>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => {
-                    navigateToView('marketplace');
-                    setMobileMenuOpen(false);
-                  }}
-                  className="block w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900"
+                  onClick={() => setDarkMode((prev) => !prev)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium text-slate-800 dark:text-slate-200 transition-colors cursor-pointer"
                 >
-                  Marketplace
+                  <span>
+                    {darkMode
+                      ? lang === 'es'
+                        ? 'Cambiar a modo claro'
+                        : 'Switch to light mode'
+                      : lang === 'es'
+                        ? 'Cambiar a modo oscuro'
+                        : 'Switch to dark mode'}
+                  </span>
+                  {darkMode ? (
+                    <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+                  ) : (
+                    <Moon className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    handleOpenDepositFlow();
-                  }}
-                  className="block w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900"
-                >
-                  Wallet & Crypto Deposit
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    openDashboard('dashboard');
-                  }}
-                  className="block w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900"
-                >
-                  User Dashboard
-                </button>
-                {isExclusiveAdmin(currentUser) && (
+              </div>
+            </div>
+
+            {/* Sticky Bottom Auth / Account Footer */}
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 space-y-2.5 shrink-0">
+              {currentUser ? (
+                <>
+                  {isApprovedMember && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        openDashboard('wallet');
+                      }}
+                      className="w-full py-2.5 px-4 text-sm font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 rounded-xl flex items-center justify-between cursor-pointer"
+                    >
+                      <span>{t.nav.wallet}</span>
+                      <span>${currentUser.walletBalance.toFixed(2)}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      navigateToView('admin');
                       setMobileMenuOpen(false);
+                      void handleSignOut();
                     }}
-                    className="block w-full text-left px-3 py-2 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900"
+                    className="w-full py-2.5 px-4 text-sm font-semibold text-rose-600 dark:text-rose-400 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-xl transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    Admin Dashboard
+                    {t.nav.signOut} ({currentUser.username})
                   </button>
-                )}
-              </>
-            ) : (
-              <div className="px-3 py-2 text-xs font-medium text-amber-700 dark:text-amber-300">
-                Verification Gate Active — Awaiting Administrator Approval
-              </div>
-            )}
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
-              {currentUser ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    void handleSignOut();
-                  }}
-                  className="w-full px-3 py-2 text-sm font-medium text-rose-600 text-left"
-                >
-                  Sign Out ({currentUser.username})
-                </button>
+                </>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setAuthInitialTab('register');
-                    setAuthModalOpen(true);
-                  }}
-                  className="w-full py-2.5 text-sm font-semibold text-white bg-blue-600 rounded-lg"
-                >
-                  Get Started
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setAuthInitialMessage('');
+                      setAuthInitialTab('register');
+                      setAuthModalOpen(true);
+                    }}
+                    className="w-full py-3 px-4 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {t.logistics.nav.getStarted}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setAuthInitialMessage('');
+                      setAuthInitialTab('login');
+                      setAuthModalOpen(true);
+                    }}
+                    className="w-full py-3 px-4 text-sm font-semibold text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {t.logistics.nav.signIn}
+                  </button>
+                </>
               )}
             </div>
           </div>
-        )}
-      </header>
+        </div>
+      )}
 
       {/* Unauthorized Admin Route Access Alert */}
       {adminAccessError && (
@@ -1452,11 +1812,11 @@ export default function App() {
       )}
 
       {/* Non-sticky Announcement Bar */}
-      {!memberLocked && announcementVisible && activeView === 'marketplace' && (
+      {isApprovedMember && announcementVisible && activeView === 'marketplace' && (
         <div className="bg-slate-900 dark:bg-blue-950 text-slate-100 border-b border-slate-800">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex items-center justify-between gap-4 text-xs">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="font-semibold text-blue-300 shrink-0">Verified Accounts:</span>
+              <span className="font-semibold text-blue-300 shrink-0">{t.banner.verifiedAccounts}</span>
               <span className="truncate text-slate-200">
                 {siteSettings.marketplaceNotice || DEFAULT_SITE_SETTINGS.marketplaceNotice}
               </span>
@@ -1474,12 +1834,12 @@ export default function App() {
       )}
 
       {/* Price Drop Alert Banner */}
-      {!memberLocked && currentUser && unreadPriceAlertNotifs.length > 0 && (
+      {isApprovedMember && unreadPriceAlertNotifs.length > 0 && (
         <div className="bg-emerald-600 dark:bg-emerald-900 text-white border-b border-emerald-700 dark:border-emerald-800">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 min-w-0">
               <BellRing className="w-4 h-4 shrink-0 text-emerald-100" />
-              <span className="font-semibold shrink-0">Price Drop Alert:</span>
+              <span className="font-semibold shrink-0">{t.banner.priceDropAlert}</span>
               <span className="truncate text-emerald-50">
                 {unreadPriceAlertNotifs[0].body}
               </span>
@@ -1490,7 +1850,7 @@ export default function App() {
                 onClick={() => openDashboard('alerts')}
                 className="px-2.5 py-1 text-xs font-semibold bg-white text-emerald-800 hover:bg-emerald-50 rounded-md transition-colors cursor-pointer"
               >
-                View Alerts ({unreadPriceAlertNotifs.length})
+                {t.banner.viewAlerts} ({unreadPriceAlertNotifs.length})
               </button>
               <button
                 type="button"
@@ -1533,7 +1893,20 @@ export default function App() {
             }}
             onLogout={handleSignOut}
           />
-        ) : activeView === 'dashboard' && currentUser && isUserAccountApproved(currentUser) ? (
+        ) : !currentUser ? (
+          <LogisticsHomepage
+            onOpenSignIn={() => {
+              setAuthInitialMessage('');
+              setAuthInitialTab('login');
+              setAuthModalOpen(true);
+            }}
+            onOpenSignUp={() => {
+              setAuthInitialMessage('');
+              setAuthInitialTab('register');
+              setAuthModalOpen(true);
+            }}
+          />
+        ) : activeView === 'dashboard' && isApprovedMember ? (
           <UserDashboard
             user={currentUser}
             authMode={authMode}
@@ -1672,7 +2045,7 @@ export default function App() {
                   adminNotes: payload.adminNotes,
                   adminUser: { uid: currentUser.uid, email: currentUser.email },
                 });
-              } else if (jwtToken) {
+              } else {
                 await apiRequest(`/api/jwt/admin/registrations/${payload.user.uid}/review`, {
                   method: 'POST',
                   jwtToken,
@@ -1682,7 +2055,7 @@ export default function App() {
                     adminNotes: payload.adminNotes,
                   },
                 });
-                await refreshJwtDashboard(jwtToken);
+                await refreshJwtDashboard(jwtToken || 'cookie-session');
               }
             }}
             onReviewDeposit={async (deposit, decision, note, rejectionReason) => {
@@ -1725,13 +2098,13 @@ export default function App() {
                   targetUser: adminUsers.find((u) => u.uid === uid),
                   adminUser: { uid: currentUser.uid, email: currentUser.email },
                 });
-              } else if (jwtToken) {
+              } else {
                 await apiRequest(`/api/jwt/admin/users/${uid}/update`, {
                   method: 'POST',
                   jwtToken,
                   body: updates,
                 });
-                await refreshJwtDashboard(jwtToken);
+                await refreshJwtDashboard(jwtToken || 'cookie-session');
               }
             }}
             onDeleteUser={async (targetUser) => {
@@ -1827,16 +2200,16 @@ export default function App() {
               <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
                 <div className="max-w-3xl flex flex-col justify-center space-y-6">
                   <div className="text-xs font-medium text-blue-600 dark:text-blue-400">
-                    BlueWhale Markethub · Verified Account Marketplace
+                    {t.hero.eyebrow}
                   </div>
                   <h1
                     className="font-display font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.08]"
                     style={{ fontSize: 'clamp(2.25rem, 4vw, 3.65rem)', textWrap: 'balance' }}
                   >
-                    Verified Accounts for Personal, Business &amp; Corporate Use
+                    {t.hero.title}
                   </h1>
                   <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
-                    Purchase pre-verified UPS, FedEx, USPS, Royal Mail, ShipStation, EasyPost, EasyShip, and Stamps.com accounts starting from $100 upward, scaled by account tier and country.
+                    {t.hero.subtitle}
                   </p>
                   <div className="flex flex-wrap items-center gap-3.5 pt-1">
                     <button
@@ -1852,7 +2225,7 @@ export default function App() {
                       }}
                       className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <span>Get Started</span>
+                      <span>{t.hero.getStarted}</span>
                       <ArrowRight className="w-4 h-4" />
                     </button>
                     <button
@@ -1861,7 +2234,7 @@ export default function App() {
                       className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-slate-900 dark:text-white bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Wallet className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      <span>Deposit Funds</span>
+                      <span>{t.hero.depositFunds}</span>
                     </button>
                   </div>
                 </div>
@@ -1871,23 +2244,23 @@ export default function App() {
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
                     <div className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>Secure Platform</span>
+                      <span>{t.hero.trustSecure}</span>
                     </div>
                     <div className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <Verified className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>Verified Business</span>
+                      <span>{t.hero.trustVerified}</span>
                     </div>
                     <div className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <Headphones className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>24/7 Support</span>
+                      <span>{t.hero.trustSupport}</span>
                     </div>
                     <div className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>Global Coverage</span>
+                      <span>{t.hero.trustGlobal}</span>
                     </div>
                     <div className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200">
                       <Lock className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>Encrypted Transactions</span>
+                      <span>{t.hero.trustEncrypted}</span>
                     </div>
                   </div>
 
@@ -1897,7 +2270,7 @@ export default function App() {
                         18,000+
                       </div>
                       <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Registered Users
+                        {t.hero.statUsers}
                       </div>
                     </div>
                     <div>
@@ -1905,7 +2278,7 @@ export default function App() {
                         70+
                       </div>
                       <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Supported Countries
+                        {t.hero.statCountries}
                       </div>
                     </div>
                     <div>
@@ -1913,7 +2286,7 @@ export default function App() {
                         12,000+
                       </div>
                       <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Orders Completed
+                        {t.hero.statOrders}
                       </div>
                     </div>
                     <div>
@@ -1921,7 +2294,7 @@ export default function App() {
                         99.9%
                       </div>
                       <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Uptime
+                        {t.hero.statUptime}
                       </div>
                     </div>
                   </div>
@@ -1934,10 +2307,10 @@ export default function App() {
               <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
                 <div className="space-y-2 max-w-2xl">
                   <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                    Verified Account Providers
+                    {t.catalog.title}
                   </h2>
                   <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300">
-                    Select your account tier (Personal, Business, or Corporate) and country below. Prices start from $100 upward depending on tier and jurisdiction.
+                    {t.catalog.subtitle}
                   </p>
                 </div>
 
@@ -1945,7 +2318,7 @@ export default function App() {
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-4 shrink-0">
                   <div>
                     <div className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                      Account Type
+                      {t.catalog.accountType}
                     </div>
                     <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
                       {ACCOUNT_TIERS.map((tier) => {
@@ -1954,14 +2327,17 @@ export default function App() {
                           <button
                             key={tier}
                             type="button"
-                            onClick={() => setSelectedAccountType(tier)}
+                            onClick={() => {
+                              setSelectedAccountType(tier);
+                              setCardSelectedTiers({});
+                            }}
                             className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                               active
                                 ? 'bg-blue-600 text-white'
                                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                             }`}
                           >
-                            {tier}
+                            {t.catalog.tierNames[tier]}
                           </button>
                         );
                       })}
@@ -1973,7 +2349,7 @@ export default function App() {
                       htmlFor="preferred-country-select"
                       className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
                     >
-                      Preferred Country
+                      {t.catalog.preferredCountry}
                     </label>
                     <div className="relative">
                       <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2017,15 +2393,15 @@ export default function App() {
 
               <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Showing{' '}
+                  {t.catalog.showingPrefix}{' '}
                   <span className="font-mono font-semibold text-slate-900 dark:text-white">
                     {filteredServices.length}
                   </span>{' '}
-                  verified <span className="font-semibold text-slate-900 dark:text-white">{selectedAccountType}</span> accounts available for{' '}
+                  {t.catalog.verifiedWord} <span className="font-semibold text-slate-900 dark:text-white">{t.catalog.tierNames[selectedAccountType]}</span> {t.catalog.accountsFor}{' '}
                   <span className="font-semibold text-slate-900 dark:text-white">{preferredCountry}</span>
                   {currentUser && (
                     <>
-                      {' · '}Wallet:{' '}
+                      {' · '}{t.catalog.walletLabel}:{' '}
                       <span className="font-mono font-semibold tabular-nums text-blue-600 dark:text-blue-400">
                         ${currentUser.walletBalance.toFixed(2)}
                       </span>
@@ -2057,7 +2433,7 @@ export default function App() {
                       onClick={() => openDashboard('orders')}
                       className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                     >
-                      View in Orders
+                      {t.catalog.viewInOrders}
                     </button>
                     <button
                       type="button"
@@ -2092,27 +2468,47 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
                 {filteredServices.map((service) => {
                   const override = servicePricingMap[service.id] || null;
+                  const cardTier = getCardTier(service.id);
+                  const businessPrice = getAccountPriceUsd(
+                    service,
+                    'Business',
+                    preferredCountry,
+                    override,
+                  );
+                  const corporatePrice = getAccountPriceUsd(
+                    service,
+                    'Corporate',
+                    preferredCountry,
+                    override,
+                  );
                   const activePrice = getAccountPriceUsd(
                     service,
-                    selectedAccountType,
+                    cardTier,
                     preferredCountry,
                     override,
                   );
                   const defaultPrice = getAccountPriceUsd(
                     service,
-                    selectedAccountType,
+                    cardTier,
                     preferredCountry,
                     null,
                   );
                   const hasPriceDrop = activePrice < defaultPrice;
-                  const canQuickBuy = Boolean(currentUser && currentUser.walletBalance >= activePrice);
+                  const hasSufficientBalance = Boolean(
+                    currentUser && currentUser.walletBalance >= activePrice,
+                  );
+                  const shortfallAmount = currentUser
+                    ? Number(Math.max(0, activePrice - currentUser.walletBalance).toFixed(2))
+                    : 0;
+                  const buySelectedLabel =
+                    cardTier === 'Corporate' ? t.catalog.buyCorporate : t.catalog.buyBusiness;
                   const isQuickBuying = quickBuyLoadingId === service.id;
                   const userServiceAlert = currentUser
                     ? priceAlerts.find(
                         (a) =>
                           a.userId === currentUser.uid &&
                           a.serviceId === service.id &&
-                          a.accountType === selectedAccountType &&
+                          a.accountType === cardTier &&
                           a.country === preferredCountry &&
                           a.status !== 'Cancelled',
                       )
@@ -2120,14 +2516,14 @@ export default function App() {
                   return (
                     <article
                       key={service.id}
-                      className="flex flex-col justify-between p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 dark:hover:border-blue-600 transition-colors"
+                      className="flex flex-col justify-between p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 dark:hover:border-blue-600 transition-colors"
                     >
                       <div className="space-y-4">
                         <div className="flex items-start justify-between gap-3">
                           <ProviderLogo providerId={service.providerId} />
-                          <div className="text-right">
-                            <div className="text-[11px] text-slate-500">
-                              {selectedAccountType} · {preferredCountry}
+                          <div className="text-right shrink-0">
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {t.catalog.tierNames[cardTier]} · {preferredCountry}
                             </div>
                             <div className="font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
                               ${activePrice.toFixed(2)}
@@ -2137,7 +2533,7 @@ export default function App() {
                                 <span className="line-through text-slate-400 mr-1">
                                   ${defaultPrice.toFixed(2)}
                                 </span>
-                                Price Drop
+                                {t.catalog.priceDrop}
                               </div>
                             )}
                           </div>
@@ -2155,117 +2551,205 @@ export default function App() {
                           </p>
                         </div>
 
-                        {/* 3-Tier Country Pricing Matrix */}
-                        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1.5 text-xs">
-                          {ACCOUNT_TIERS.map((tier) => {
-                            const tierPrice = getAccountPriceUsd(
-                              service,
-                              tier,
-                              preferredCountry,
-                              override,
-                            );
-                            const isSelectedTier = tier === selectedAccountType;
-                            return (
-                              <div
-                                key={tier}
-                                className={`flex items-center justify-between ${
-                                  isSelectedTier
-                                    ? 'font-semibold text-blue-700 dark:text-blue-300'
-                                    : 'text-slate-500 dark:text-slate-400'
-                                }`}
-                              >
-                                <span>{tier} Account</span>
-                                <span className="font-mono tabular-nums">${tierPrice.toFixed(2)}</span>
-                              </div>
-                            );
-                          })}
+                        {/* Interactive Business vs. Corporate Tier Selector */}
+                        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            <span>{t.catalog.chooseTierLabel}</span>
+                            <span className="truncate max-w-[55%]">{preferredCountry}</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            {(['Business', 'Corporate'] as const).map((tier) => {
+                              const tierPrice = tier === 'Business' ? businessPrice : corporatePrice;
+                              const isSelectedTier = cardTier === tier;
+                              return (
+                                <button
+                                  key={tier}
+                                  type="button"
+                                  aria-pressed={isSelectedTier}
+                                  onClick={() =>
+                                    setCardSelectedTiers((prev) => ({
+                                      ...prev,
+                                      [service.id]: tier,
+                                    }))
+                                  }
+                                  className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                                    isSelectedTier
+                                      ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/45 ring-1 ring-blue-600/20'
+                                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 hover:border-slate-300 dark:hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div
+                                    className={`text-[11px] font-semibold truncate ${
+                                      isSelectedTier
+                                        ? 'text-blue-700 dark:text-blue-300'
+                                        : 'text-slate-700 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {t.catalog.tierNames[tier]}
+                                  </div>
+                                  <div className="font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white mt-0.5">
+                                    ${tierPrice.toFixed(2)}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
 
                         <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
                           <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-                            <span>Activation</span>
+                            <span>{t.catalog.activation}</span>
                             <span className="font-medium text-slate-900 dark:text-white">
                               {service.activationWindow}
                             </span>
                           </div>
                           <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-                            <span>Verification</span>
+                            <span>{t.catalog.verification}</span>
                             <span className="font-medium text-slate-900 dark:text-white">
                               {service.verificationLevel}
                             </span>
                           </div>
                           <div className="pt-1 text-slate-500 dark:text-slate-400 leading-relaxed">
                             <span className="font-medium text-slate-700 dark:text-slate-300">
-                              Available Countries ({service.countries.length}):{' '}
+                              {t.catalog.availableCountries} ({service.countries.length}):{' '}
                             </span>
                             {service.countries.join(', ')}
                           </div>
                         </div>
                       </div>
 
-                      <div className="mt-5 space-y-2">
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <button
-                            type="button"
-                            onClick={() => setDetailService(service)}
-                            className="inline-flex items-center justify-center px-3 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                          >
-                            Learn More
-                          </button>
-                          {canQuickBuy ? (
+                      <div className="mt-5 space-y-2.5">
+                        {/* Inline wallet shortfall warning when insufficient */}
+                        {currentUser && !hasSufficientBalance && (
+                          <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                            <span className="font-mono tabular-nums">
+                              {t.catalog.neededPrefix} ${activePrice.toFixed(2)}
+                            </span>
+                            <span className="font-mono font-bold tabular-nums text-rose-600 dark:text-rose-400">
+                              {t.catalog.shortfallPrefix} ${shortfallAmount.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Primary CTA: Buy Selected Tier (opens confirmation summary) OR Deposit Funds */}
+                        {currentUser && !hasSufficientBalance ? (
+                          <>
                             <button
                               type="button"
-                              disabled={quickBuyLoadingId !== null}
-                              onClick={() => void handleQuickBuy(service)}
-                              title={`Instant 1-click purchase from wallet ($${activePrice.toFixed(2)})`}
-                              className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              onClick={() => setDepositModalOpen(true)}
+                              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                             >
-                              <Zap className="w-3.5 h-3.5 shrink-0" />
-                              <span>{isQuickBuying ? 'Buying...' : 'Quick Buy'}</span>
+                              <Wallet className="w-3.5 h-3.5 shrink-0" />
+                              <span>{t.catalog.depositFunds}</span>
                             </button>
-                          ) : (
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openPurchaseForService(service, cardTier)}
+                                className="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                {t.catalog.reviewCheckout}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDetailService(service)}
+                                className="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                {t.catalog.learnMore}
+                              </button>
+                            </div>
+
                             <button
                               type="button"
-                              onClick={() => setSelectedService(service)}
-                              className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              onClick={() =>
+                                handleOpenPriceAlertModal(service, cardTier, preferredCountry)
+                              }
+                              className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                                userServiceAlert?.status === 'Triggered'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                  : userServiceAlert?.status === 'Active'
+                                    ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
+                                    : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-600 hover:text-blue-600 dark:hover:text-blue-400'
+                              }`}
                             >
-                              <span>Buy Account</span>
+                              {userServiceAlert?.status === 'Triggered' ? (
+                                <>
+                                  <BellRing className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {t.catalog.targetHit} (${(userServiceAlert.triggeredPrice || userServiceAlert.targetPrice).toFixed(0)})
+                                  </span>
+                                </>
+                              ) : userServiceAlert?.status === 'Active' ? (
+                                <>
+                                  <BellRing className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{t.catalog.alertUnder} ${userServiceAlert.targetPrice.toFixed(0)}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Bell className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{t.catalog.alertMe}</span>
+                                </>
+                              )}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isQuickBuying}
+                              onClick={() => openPurchaseForService(service, cardTier)}
+                              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <span>
+                                {isQuickBuying ? t.catalog.buying : buySelectedLabel}
+                              </span>
                               <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                             </button>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleOpenPriceAlertModal(service, selectedAccountType, preferredCountry)
-                          }
-                          className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                            userServiceAlert?.status === 'Triggered'
-                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                              : userServiceAlert?.status === 'Active'
-                                ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
-                                : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-600 hover:text-blue-600 dark:hover:text-blue-400'
-                          }`}
-                        >
-                          {userServiceAlert?.status === 'Triggered' ? (
-                            <>
-                              <BellRing className="w-3.5 h-3.5 shrink-0" />
-                              <span>
-                                Target Hit! (${(userServiceAlert.triggeredPrice || userServiceAlert.targetPrice).toFixed(0)})
-                              </span>
-                            </>
-                          ) : userServiceAlert?.status === 'Active' ? (
-                            <>
-                              <BellRing className="w-3.5 h-3.5 shrink-0" />
-                              <span>Alert &lt; ${userServiceAlert.targetPrice.toFixed(0)}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Bell className="w-3.5 h-3.5 shrink-0" />
-                              <span>Alert Me</span>
-                            </>
-                          )}
-                        </button>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setDetailService(service)}
+                                className="inline-flex items-center justify-center px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                {t.catalog.learnMore}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenPriceAlertModal(service, cardTier, preferredCountry)
+                                }
+                                className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                                  userServiceAlert?.status === 'Triggered'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                    : userServiceAlert?.status === 'Active'
+                                      ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
+                                      : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-600 hover:text-blue-600 dark:hover:text-blue-400'
+                                }`}
+                              >
+                                {userServiceAlert?.status === 'Triggered' ? (
+                                  <>
+                                    <BellRing className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      ${(userServiceAlert.triggeredPrice || userServiceAlert.targetPrice).toFixed(0)}
+                                    </span>
+                                  </>
+                                ) : userServiceAlert?.status === 'Active' ? (
+                                  <>
+                                    <BellRing className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">${userServiceAlert.targetPrice.toFixed(0)}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Bell className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{t.catalog.alertMe}</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </div>
                     </article>
                   );
@@ -2281,22 +2765,22 @@ export default function App() {
               <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 space-y-12">
                 <div className="max-w-2xl">
                   <h2 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-                    How BlueWhale Markethub Works
+                    {t.howItWorks.title}
                   </h2>
                   <p className="mt-2 text-sm sm:text-base text-slate-600 dark:text-slate-300">
-                    Five structured steps from registration to verified crypto funding and Personal, Business, or Corporate account delivery.
+                    {t.howItWorks.subtitle}
                   </p>
                 </div>
 
                 {/* 5-Step Process Strip */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-                  {HOW_IT_WORKS_STEPS.map((item) => (
+                  {t.howItWorks.steps.map((item) => (
                     <div
                       key={item.step}
                       className="p-5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
                     >
                       <div className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
-                        Step {item.step}
+                        {t.howItWorks.stepLabel} {item.step}
                       </div>
                       <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                         {item.title}
@@ -2325,10 +2809,10 @@ export default function App() {
             <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 space-y-8">
               <div className="max-w-2xl">
                 <h2 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-                  Trusted by Account Buyers Worldwide
+                  {t.testimonials.title}
                 </h2>
                 <p className="mt-2 text-sm sm:text-base text-slate-600 dark:text-slate-300">
-                  Verified feedback from individuals, businesses, and corporate teams purchasing verified accounts on BlueWhale Markethub.
+                  {t.testimonials.subtitle}
                 </p>
               </div>
 
@@ -2369,40 +2853,77 @@ export default function App() {
                   <div className="lg:col-span-7 space-y-6">
                     <div>
                       <h2 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-                        Frequently Asked Questions
+                        {t.faq.title}
                       </h2>
                       <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                        Clear answers on Personal, Business, and Corporate tiers, $100+ country pricing, crypto deposits, and activation speed.
+                        {t.faq.subtitle}
                       </p>
                     </div>
 
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={faqSearchQuery}
+                        onChange={(e) => setFaqSearchQuery(e.target.value)}
+                        placeholder={t.faq.searchPlaceholder}
+                        aria-label={t.faq.searchAria}
+                        className="w-full pl-10 pr-10 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                      {faqSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setFaqSearchQuery('')}
+                          aria-label={t.faq.clearSearch}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+
                     <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-950">
-                      {FAQ_ITEMS.map((item, idx) => {
-                        const isOpen = openFaqIndex === idx;
-                        return (
-                          <div key={item.question}>
-                            <button
-                              type="button"
-                              onClick={() => setOpenFaqIndex(isOpen ? null : idx)}
-                              className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
-                            >
-                              <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                                {item.question}
-                              </span>
-                              <ChevronDown
-                                className={`w-4 h-4 text-slate-500 transition-transform shrink-0 ${
-                                  isOpen ? 'rotate-180' : ''
-                                }`}
-                              />
-                            </button>
-                            {isOpen && (
-                              <div className="px-5 pb-4 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                                {item.answer}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {filteredFaqs.length === 0 ? (
+                        <div className="px-5 py-8 text-center space-y-2">
+                          <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                            {t.faq.noResultsPrefix} &ldquo;{faqSearchQuery.trim()}&rdquo;.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setFaqSearchQuery('')}
+                            className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            {t.faq.clearSearch}
+                          </button>
+                        </div>
+                      ) : (
+                        filteredFaqs.map((item) => {
+                          const isOpen = openFaqIndex === item.idx;
+                          return (
+                            <div key={item.idx}>
+                              <button
+                                type="button"
+                                onClick={() => setOpenFaqIndex(isOpen ? null : item.idx)}
+                                className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                              >
+                                <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                                  {item.question}
+                                </span>
+                                <ChevronDown
+                                  className={`w-4 h-4 text-slate-500 transition-transform shrink-0 ${
+                                    isOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+                              {isOpen && (
+                                <div className="px-5 pb-4 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                                  {item.answer}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
                   </div>
 
@@ -2412,10 +2933,10 @@ export default function App() {
                       <div className="flex items-center justify-between gap-3">
                         <div>
                           <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                            Live Cryptocurrency Rates
+                            {t.cryptoWidget.title}
                           </h3>
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Reference USD market quotes for wallet deposits
+                            {t.cryptoWidget.subtitle}
                           </p>
                         </div>
                         <button
@@ -2473,8 +2994,8 @@ export default function App() {
                           <Clock className="w-3.5 h-3.5" />
                           <span>
                             {cryptoUpdatedAt
-                              ? `Updated ${new Date(cryptoUpdatedAt).toLocaleTimeString()}`
-                              : 'Live market feed'}
+                              ? `${t.cryptoWidget.updatedPrefix} ${new Date(cryptoUpdatedAt).toLocaleTimeString()}`
+                              : t.cryptoWidget.liveFeed}
                           </span>
                         </span>
                         <button
@@ -2482,7 +3003,7 @@ export default function App() {
                           onClick={handleOpenDepositFlow}
                           className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                         >
-                          Deposit from $100 →
+                          {t.cryptoWidget.depositFrom}
                         </button>
                       </div>
                     </div>
@@ -2502,15 +3023,15 @@ export default function App() {
             <div className="lg:col-span-5 space-y-3">
               <div className="font-display text-lg font-bold text-white">BlueWhale Markethub</div>
               <p className="text-xs sm:text-sm text-slate-400 leading-relaxed max-w-md">
-                BlueWhale Markethub is a verified account marketplace offering Personal, Business, and Corporate accounts across 8 providers and 14 countries starting from $100+.
+                {t.footer.description}
               </p>
               <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
                 <ShieldCheck className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>Encrypted Transactions · Compliance Verified · 24/7 Support Desk</span>
+                <span>{t.footer.trustLine}</span>
               </div>
               <div className="flex items-center gap-2 text-xs text-slate-300 pt-1">
                 <Mail className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>Support Email:</span>
+                <span>{t.footer.supportEmailLabel}</span>
                 <a
                   href={`mailto:${SUPPORT_EMAIL}`}
                   className="font-semibold text-blue-400 hover:underline"
@@ -2524,14 +3045,14 @@ export default function App() {
             <div className="lg:col-span-3 grid grid-cols-2 gap-2.5 text-xs">
               {(
                 [
-                  { id: 'about', label: 'About Us' },
-                  { id: 'contact', label: 'Contact Us' },
-                  { id: 'privacy', label: 'Privacy Policy' },
-                  { id: 'terms', label: 'Terms Of Service' },
-                  { id: 'refund', label: 'Refund Policy' },
-                  { id: 'aml', label: 'AML Policy' },
-                  { id: 'faq', label: 'FAQ' },
-                  { id: 'support', label: 'Support' },
+                  { id: 'about', label: t.footer.links.about },
+                  { id: 'contact', label: t.footer.links.contact },
+                  { id: 'privacy', label: t.footer.links.privacy },
+                  { id: 'terms', label: t.footer.links.terms },
+                  { id: 'refund', label: t.footer.links.refund },
+                  { id: 'aml', label: t.footer.links.aml },
+                  { id: 'faq', label: t.footer.links.faq },
+                  { id: 'support', label: t.footer.links.support },
                 ] as const
               ).map((link) => (
                 <button
@@ -2547,9 +3068,9 @@ export default function App() {
 
             {/* Newsletter Subscription */}
             <div className="lg:col-span-4 space-y-3">
-              <div className="text-xs font-semibold text-white">Newsletter Subscription</div>
+              <div className="text-xs font-semibold text-white">{t.footer.newsletterTitle}</div>
               <p className="text-xs text-slate-400">
-                Receive verified account inventory alerts, country additions, and pricing announcements.
+                {t.footer.newsletterSubtitle}
               </p>
               <form onSubmit={handleNewsletterSubmit} className="flex items-center gap-2">
                 <div className="relative flex-1">
@@ -2568,7 +3089,7 @@ export default function App() {
                   disabled={newsletterStatus === 'submitting'}
                   className="px-4 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  {newsletterStatus === 'submitting' ? 'Saving...' : 'Subscribe'}
+                  {newsletterStatus === 'submitting' ? t.footer.saving : t.footer.subscribe}
                 </button>
               </form>
               {newsletterMessage && (
@@ -2584,13 +3105,13 @@ export default function App() {
           </div>
 
           <div className="pt-6 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-            <span>© {new Date().getFullYear()} BlueWhale Markethub. All rights reserved.</span>
+            <span>© {new Date().getFullYear()} BlueWhale Markethub. {t.footer.rightsReserved}</span>
             <span>
-              Support:{' '}
+              {t.footer.supportLabel}{' '}
               <a href={`mailto:${SUPPORT_EMAIL}`} className="text-slate-300 hover:text-white underline">
                 {SUPPORT_EMAIL}
               </a>{' '}
-              · BTC · ETH · USDT ERC20 · USDT TRC20
+              · USDT TRC20 · BTC · SOL · ETH · USDT ERC20
             </span>
           </div>
         </div>
@@ -2610,6 +3131,11 @@ export default function App() {
           setJwtToken(token);
           setAuthMode('jwt');
           setCurrentUser(user);
+          saveRememberedAuthHint({
+            email: user.email,
+            fullName: user.fullName,
+            authProvider: 'password',
+          });
           if (vCode) setVerificationPreviewCode(vCode);
           void refreshJwtDashboard(token);
           if (isExclusiveAdmin(user)) {
@@ -2623,7 +3149,10 @@ export default function App() {
         }}
         onGoogleSuccess={async (extra) => {
           const fbUser = auth.currentUser;
-          if (!fbUser) return;
+          if (!fbUser) {
+            throw new Error('Google sign-in did not return an active session. Please try again.');
+          }
+          const ctx = securityCtxRef.current;
           const profile = await ensureFirebaseUserProfile({
             uid: fbUser.uid,
             email: fbUser.email || '',
@@ -2631,15 +3160,25 @@ export default function App() {
             username: extra.username,
             country: extra.country,
             phoneNumber: extra.phoneNumber,
-            ipAddress: securityCtx.ipAddress,
-            userAgent: securityCtx.userAgent,
-            deviceLabel: securityCtx.deviceLabel,
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+            deviceLabel: ctx.deviceLabel,
+          });
+          void syncGoogleRecordWithServer(fbUser, extra);
+          saveRememberedAuthHint({
+            email: profile.email || fbUser.email || '',
+            fullName: profile.fullName || extra.fullName,
+            authProvider: 'google',
           });
           if (!isUserAccountApproved(profile)) {
             return profile;
           }
           setAuthMode('firebase');
           setCurrentUser(profile);
+          setAuthReady(true);
+          if (SUPPORTED_COUNTRIES.includes(profile.country as SupportedCountry)) {
+            setPreferredCountry(profile.country as SupportedCountry);
+          }
           if (isExclusiveAdmin(profile)) {
             navigateToView('admin');
           } else {
@@ -2651,7 +3190,7 @@ export default function App() {
       />
 
       <DepositModal
-        isOpen={depositModalOpen && !memberLocked}
+        isOpen={depositModalOpen && isApprovedMember}
         jwtToken={jwtToken}
         clientUid={currentUser?.uid}
         onClose={() => setDepositModalOpen(false)}
@@ -2667,14 +3206,14 @@ export default function App() {
         onClose={() => setPaymentGuideOpen(false)}
         initialAsset={paymentGuideAsset}
         onProceedToDeposit={
-          depositModalOpen || memberLocked ? undefined : handleOpenDepositFlow
+          depositModalOpen || !isApprovedMember ? undefined : handleOpenDepositFlow
         }
       />
 
       <ServiceDetailModal
-        service={memberLocked ? null : detailService}
+        service={isApprovedMember ? detailService : null}
         selectedCountry={preferredCountry}
-        selectedAccountType={selectedAccountType}
+        selectedAccountType={detailService ? getCardTier(detailService.id) : selectedAccountType}
         priceOverride={detailService ? servicePricingMap[detailService.id] || null : null}
         hasActiveAlert={Boolean(
           currentUser &&
@@ -2689,14 +3228,16 @@ export default function App() {
         )}
         onClose={() => setDetailService(null)}
         onOrderService={(svc, tier) => {
-          setSelectedAccountType(tier);
-          setSelectedService(svc);
+          if (tier === 'Business' || tier === 'Corporate') {
+            setCardSelectedTiers((prev) => ({ ...prev, [svc.id]: tier }));
+          }
+          openPurchaseForService(svc, tier);
         }}
         onOpenPriceAlert={(svc, tier) => handleOpenPriceAlertModal(svc, tier, preferredCountry)}
       />
 
       <PriceAlertModal
-        service={memberLocked ? null : alertModalService}
+        service={isApprovedMember ? alertModalService : null}
         initialCountry={alertModalInitialCountry}
         initialAccountType={alertModalInitialTier}
         priceOverrides={servicePricingMap}
@@ -2714,9 +3255,9 @@ export default function App() {
       />
 
       <PurchaseModal
-        service={memberLocked ? null : selectedService}
+        service={isApprovedMember ? selectedService : null}
         country={preferredCountry}
-        initialAccountType={selectedAccountType}
+        initialAccountType={modalInitialTier}
         priceOverride={selectedService ? servicePricingMap[selectedService.id] || null : null}
         walletBalance={currentUser?.walletBalance || 0}
         isAuthenticated={Boolean(currentUser)}

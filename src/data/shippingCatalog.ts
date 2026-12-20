@@ -237,33 +237,48 @@ export function getAccountPriceUsd(
   return Math.max(MINIMUM_ACCOUNT_PRICE_USD, price);
 }
 
-export type CryptoCurrencyCode = 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+export type CryptoCurrencyCode = 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
 
 export interface CryptoWallet {
   code: CryptoCurrencyCode;
   symbol: string;
   name: string;
   networkLabel: string;
-  /** PLACEHOLDER: replace with your real receiving address. */
   address: string;
   confirmationsRequired: number;
 }
 
 export const CRYPTO_WALLETS: CryptoWallet[] = [
   {
+    code: 'USDT_TRC20',
+    symbol: 'USDT',
+    name: 'Tether USD (TRC20)',
+    networkLabel: 'Tron (TRC20)',
+    address: 'TNXxBjpzPSfMNjvJcvPn6wwcKr9unmKSzz',
+    confirmationsRequired: 20,
+  },
+  {
     code: 'BTC',
     symbol: 'BTC',
     name: 'Bitcoin',
     networkLabel: 'Bitcoin Network',
-    address: 'REPLACE_WITH_YOUR_BTC_ADDRESS',
+    address: 'bc1q2tujay66dx872cjwg9z9lza0uz2dgvwkv27v3l',
     confirmationsRequired: 2,
+  },
+  {
+    code: 'SOL',
+    symbol: 'SOL',
+    name: 'Solana',
+    networkLabel: 'Solana Network',
+    address: 'HexmvRh84Kq5mcZE8hXwqo4rf7j1ypAmkGpsskeF2oJb',
+    confirmationsRequired: 32,
   },
   {
     code: 'ETH',
     symbol: 'ETH',
     name: 'Ethereum',
     networkLabel: 'Ethereum (ERC20)',
-    address: 'REPLACE_WITH_YOUR_ETH_ADDRESS',
+    address: '0xb3eD4570A68cba3EDAaC7A2d4964138Fcb852B83',
     confirmationsRequired: 12,
   },
   {
@@ -271,16 +286,8 @@ export const CRYPTO_WALLETS: CryptoWallet[] = [
     symbol: 'USDT',
     name: 'Tether USD (ERC20)',
     networkLabel: 'Ethereum (ERC20)',
-    address: 'REPLACE_WITH_YOUR_USDT_ERC20_ADDRESS',
+    address: '0xb3eD4570A68cba3EDAaC7A2d4964138Fcb852B83',
     confirmationsRequired: 12,
-  },
-  {
-    code: 'USDT_TRC20',
-    symbol: 'USDT',
-    name: 'Tether USD (TRC20)',
-    networkLabel: 'Tron (TRC20)',
-    address: 'REPLACE_WITH_YOUR_USDT_TRC20_ADDRESS',
-    confirmationsRequired: 20,
   },
 ];
 
@@ -297,7 +304,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   },
   {
     question: 'What payment methods are accepted?',
-    answer: 'Bitcoin, Ethereum, USDT ERC20 and USDT TRC20.',
+    answer: 'USDT TRC20, Bitcoin, Solana, Ethereum, and USDT ERC20.',
   },
   {
     question: 'Minimum deposit?',

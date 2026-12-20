@@ -75,7 +75,7 @@
         },
         "registrationCrypto": {
           "type": "string",
-          "enum": ["BTC", "ETH", "USDT_ERC20", "USDT_TRC20"]
+          "enum": ["USDT_TRC20", "BTC", "SOL", "ETH", "USDT_ERC20"]
         },
         "registrationFeeAmount": {
           "type": "number"
@@ -207,7 +207,7 @@
         },
         "currency": {
           "type": "string",
-          "enum": ["BTC", "ETH", "USDT_ERC20", "USDT_TRC20"]
+          "enum": ["USDT_TRC20", "BTC", "SOL", "ETH", "USDT_ERC20"]
         },
         "walletAddress": {
           "type": "string",
@@ -838,7 +838,7 @@
         },
         "currency": {
           "type": "string",
-          "enum": ["BTC", "ETH", "USDT_ERC20", "USDT_TRC20"]
+          "enum": ["USDT_TRC20", "BTC", "SOL", "ETH", "USDT_ERC20"]
         },
         "walletAddress": {
           "type": "string",

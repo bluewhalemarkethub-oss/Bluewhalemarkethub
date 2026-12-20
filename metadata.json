@@ -1,6 +1,6 @@
 {
   "name": "BlueWhale Markethub",
-  "description": "Verified account marketplace for buying Personal, Business, and Corporate accounts across UPS, FedEx, USPS, Royal Mail, ShipStation, EasyPost, EasyShip, and Stamps.com starting at $100+ by country and account tier.",
+  "description": "Global freight, shipping, and supply chain logistics platform connecting commercial shippers to ocean freight, air cargo, ground delivery, and customs clearance across 14 countries and 8 carrier networks.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

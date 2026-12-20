@@ -9,8 +9,10 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { CRYPTO_WALLETS, type CryptoCurrencyCode } from '../data/shippingCatalog';
+import { QrCodeCanvas } from './QrCodeCanvas';
+import { useLanguage } from '../lib/i18n';
 
-export type InstructionAssetTab = 'BTC' | 'ETH' | 'USDT';
+export type InstructionAssetTab = 'BTC' | 'SOL' | 'ETH' | 'USDT';
 
 interface PaymentInstructionsModalProps {
   isOpen: boolean;
@@ -111,6 +113,41 @@ const ASSET_CONTENT: Record<
       },
     ],
   },
+  SOL: {
+    title: 'Solana (SOL)',
+    shortLabel: 'Solana (SOL)',
+    networkSummary: 'Network: Solana Mainnet (SPL)',
+    feeTip:
+      'Solana network fees are typically under $0.01 USD, making transfers fast and low-cost.',
+    confirmationsNote: 'Requires 32 Solana confirmations (typically under 1 minute).',
+    steps: [
+      {
+        title: 'Create & verify an account on a supported exchange',
+        detail:
+          'Sign up on Coinbase, Kraken, Binance, or Crypto.com and complete quick verification to buy Solana (SOL).',
+      },
+      {
+        title: 'Purchase Solana (SOL) covering your payment amount',
+        detail:
+          'Buy the required USD equivalent in SOL plus a small buffer (~$1) to cover exchange withdrawal fees.',
+      },
+      {
+        title: 'Copy the BlueWhale Solana (SOL) wallet address',
+        detail:
+          'Copy the Solana address shown below or scan the QR code inside the payment screen.',
+      },
+      {
+        title: 'Send SOL on the Solana network',
+        detail:
+          'Select Solana (SOL) network on your exchange or wallet (Phantom, Solflare, etc.), paste the address, and confirm.',
+      },
+      {
+        title: 'Submit your transaction signature & receipt screenshot',
+        detail:
+          'Copy the resulting transaction signature (TxID) and upload a clear screenshot or PDF of the withdrawal confirmation.',
+      },
+    ],
+  },
   ETH: {
     title: 'Ethereum (ETH)',
     shortLabel: 'Ethereum (ETH)',
@@ -185,6 +222,7 @@ const ASSET_CONTENT: Record<
 };
 
 export function mapCurrencyCodeToAssetTab(code?: CryptoCurrencyCode): InstructionAssetTab {
+  if (code === 'SOL') return 'SOL';
   if (code === 'ETH') return 'ETH';
   if (code === 'USDT_ERC20' || code === 'USDT_TRC20') return 'USDT';
   return 'BTC';
@@ -196,6 +234,7 @@ export function PaymentInstructionsModal({
   initialAsset = 'BTC',
   onProceedToDeposit,
 }: PaymentInstructionsModalProps) {
+  const { t } = useLanguage();
   const [activeAsset, setActiveAsset] = useState<InstructionAssetTab>(initialAsset);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
@@ -249,17 +288,17 @@ export function PaymentInstructionsModal({
               id="payment-guide-title"
               className="font-display text-xl font-bold text-slate-900 dark:text-white"
             >
-              How to Buy &amp; Send Cryptocurrency
+              {t.payment.guideTitle}
             </h2>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-              Step-by-step walkthrough for first-time buyers funding a BlueWhale Markethub wallet ($100.00 minimum deposit).
+              {t.payment.guideSubtitle}
             </p>
           </div>
         </div>
 
         {/* Asset Segmented Control */}
         <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-          {(['BTC', 'ETH', 'USDT'] as InstructionAssetTab[]).map((tab) => {
+          {(['BTC', 'SOL', 'ETH', 'USDT'] as InstructionAssetTab[]).map((tab) => {
             const active = activeAsset === tab;
             return (
               <button
@@ -292,34 +331,44 @@ export function PaymentInstructionsModal({
             {content.networkSummary}
           </div>
 
-          <div className="space-y-2 pt-1">
+          <div className="space-y-3 pt-1">
             {matchingWallets.map((wallet) => {
               const copied = copiedCode === wallet.code;
               return (
                 <div
                   key={wallet.code}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                 >
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      {wallet.name} · {wallet.networkLabel}
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div>
+                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        {wallet.name} · {wallet.networkLabel}
+                      </div>
+                      <code className="block text-xs font-mono text-slate-900 dark:text-slate-100 break-all mt-1">
+                        {wallet.address}
+                      </code>
                     </div>
-                    <code className="block text-xs font-mono text-slate-900 dark:text-slate-100 break-all mt-0.5">
-                      {wallet.address}
-                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAddress(wallet.code, wallet.address)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md shrink-0 whitespace-nowrap cursor-pointer"
+                    >
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copied ? t.payment.copied : t.payment.copy}</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyAddress(wallet.code, wallet.address)}
-                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md shrink-0 whitespace-nowrap"
-                  >
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copied ? 'Copied' : 'Copy Address'}</span>
-                  </button>
+                  <div className="flex justify-center shrink-0">
+                    <QrCodeCanvas
+                      value={wallet.address}
+                      size={92}
+                      label={`${wallet.name} QR Code`}
+                      caption={t.payment.scanQrLabel}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -410,7 +459,7 @@ export function PaymentInstructionsModal({
               onClick={onClose}
               className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
             >
-              Close
+              {t.payment.close}
             </button>
             {onProceedToDeposit && (
               <button
@@ -421,7 +470,7 @@ export function PaymentInstructionsModal({
                 }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg"
               >
-                <span>Open Deposit Form</span>
+                <span>{t.payment.openDepositForm}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             )}

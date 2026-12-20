@@ -32,22 +32,43 @@ const JWT_SECRET =
     .digest('hex');
 const SESSION_COOKIE_NAME = 'bw_session';
 const CSRF_COOKIE_NAME = 'bw_csrf_token';
-const REGISTRATION_FEE_USD = 5;
-const ADMIN_EMAIL_CANONICAL = (process.env.ADMIN_EMAIL || 'johnblessing9977@gmail.com').trim().toLowerCase();
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const REGISTRATION_FEE_USD = 10;
+const ADMIN_EMAIL_CANONICAL = (process.env.ADMIN_EMAIL || 'bluewhalemarkethub@gmail.com').trim().toLowerCase();
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), '.data'));
 const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads', 'receipts');
 const STORE_PATH = path.join(DATA_DIR, 'bluewhale-jwt-store.json');
+const STORE_BACKUP_PATH = path.join(DATA_DIR, 'bluewhale-jwt-store.backup.json');
+const RESET_CODE_TTL_MS = 15 * 60 * 1000;
+const RESET_MAX_ATTEMPTS = 5;
+const GENERIC_RESET_MESSAGE =
+  'If an account exists for that email, reset instructions have been sent.';
+
+function loadFirebaseWebApiKey(): string {
+  if (process.env.FIREBASE_WEB_API_KEY) {
+    return process.env.FIREBASE_WEB_API_KEY.trim();
+  }
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+      if (typeof parsed.apiKey === 'string') {
+        return parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+  return '';
+}
+
+const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
 
 type SimpleAccountStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 type CanonicalUserStatus = 'Pending Payment' | 'Approved' | 'Rejected' | 'Suspended';
 type LegacyOrCanonicalStatus = CanonicalUserStatus | 'active' | 'suspended';
 
 function normalizeEmailInput(email: string): string {
-  const clean = email.trim().toLowerCase();
-  if (clean === 'johnblessing9977@gmail') {
-    return ADMIN_EMAIL_CANONICAL;
-  }
-  return clean;
+  return email.trim().toLowerCase();
 }
 
 function isApprovedUserStatus(status?: string): boolean {
@@ -104,8 +125,50 @@ function getLoginBlockedMessage(simple: SimpleAccountStatus): string {
   return '';
 }
 
+type SimplePaymentStatus = 'unpaid' | 'pending_verification' | 'verified' | 'rejected';
+type VerificationState = 'pending_payment' | 'under_review' | 'approved' | 'rejected' | 'suspended';
+
+function resolveSimplePaymentStatus(user: JwtUserRecord): SimplePaymentStatus {
+  if (
+    user.role === 'admin' &&
+    normalizeEmailInput(user.email) === ADMIN_EMAIL_CANONICAL
+  ) {
+    return 'verified';
+  }
+  if (
+    user.payment_status === 'unpaid' ||
+    user.payment_status === 'pending_verification' ||
+    user.payment_status === 'verified' ||
+    user.payment_status === 'rejected'
+  ) {
+    return user.payment_status;
+  }
+  if (user.registrationPaymentStatus === 'Approved') return 'verified';
+  if (user.registrationPaymentStatus === 'Pending Review') return 'pending_verification';
+  if (user.registrationPaymentStatus === 'Rejected') return 'rejected';
+  return 'unpaid';
+}
+
+function resolveVerificationState(user: JwtUserRecord): VerificationState {
+  const accountStatus = resolveSimpleAccountStatus(user);
+  const paymentStatus = resolveSimplePaymentStatus(user);
+  if (
+    (user.role === 'admin' && normalizeEmailInput(user.email) === ADMIN_EMAIL_CANONICAL) ||
+    (accountStatus === 'approved' && paymentStatus === 'verified')
+  ) {
+    return 'approved';
+  }
+  if (accountStatus === 'suspended') return 'suspended';
+  if (accountStatus === 'rejected') return 'rejected';
+  if (paymentStatus === 'pending_verification') return 'under_review';
+  if (accountStatus === 'pending' && paymentStatus === 'verified') return 'under_review';
+  return 'pending_payment';
+}
+
 interface JwtUserRecord {
   uid: string;
+  firebaseUid?: string;
+  authProvider?: 'password' | 'google';
   fullName: string;
   username: string;
   email: string;
@@ -115,9 +178,13 @@ interface JwtUserRecord {
   role: 'customer' | 'admin';
   status: LegacyOrCanonicalStatus;
   account_status?: SimpleAccountStatus;
+  payment_status?: SimplePaymentStatus;
   isVerified: boolean;
   emailVerificationCode: string;
-  passwordResetCode: string | null;
+  passwordResetCode?: string | null;
+  passwordResetCodeHash?: string | null;
+  passwordResetExpiresAt?: string | null;
+  passwordResetAttempts?: number;
   walletBalance: number;
   totalDeposits: number;
   totalPurchases: number;
@@ -126,7 +193,7 @@ interface JwtUserRecord {
   registrationPaymentStatus?: 'Unpaid' | 'Pending Review' | 'Approved' | 'Rejected';
   registrationPaymentId?: string;
   registrationTxId?: string;
-  registrationCrypto?: 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+  registrationCrypto?: 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
   registrationFeeAmount?: number;
   registrationReceiptDataUrl?: string;
   registrationReceiptFileName?: string;
@@ -147,7 +214,7 @@ interface RegistrationPaymentRecord {
   username: string;
   fullName: string;
   amount: number;
-  currency: 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+  currency: 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
   walletAddress: string;
   txId: string;
   receiptDataUrl: string;
@@ -167,7 +234,7 @@ interface DepositRecord {
   username: string;
   userName?: string;
   amount: number;
-  currency: 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+  currency: 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
   walletAddress: string;
   txHash: string;
   receiptUrl?: string;
@@ -377,46 +444,95 @@ interface StoreState {
   siteSettings: SiteSettingsRecord;
 }
 
+function maskEmailForLog(email: string): string {
+  const clean = normalizeEmailInput(email || '');
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return '[invalid-email]';
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  return `${local.slice(0, 1)}***@${domain}`;
+}
+
+function logAuthEvent(
+  event: string,
+  reason: string,
+  email?: string,
+  extra?: string,
+): void {
+  const masked = email ? ` email=${maskEmailForLog(email)}` : '';
+  const suffix = extra ? ` ${extra}` : '';
+  console.warn(`[AUTH] event=${event} reason=${reason}${masked}${suffix}`);
+}
+
+function hashResetCode(uid: string, cleanEmail: string, code: string): string {
+  return crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`reset:${uid}:${cleanEmail}:${code}`)
+    .digest('hex');
+}
+
+function parseStoreFile(filePath: string): StoreState | null {
+  if (!fs.existsSync(filePath)) return null;
+  const fallbackSettings = defaultSiteSettings();
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw) as Partial<StoreState>;
+  const loadedUsers = (parsed.users || []).map((u) => {
+    const cleanEmail = normalizeEmailInput(u.email || '');
+    const normalizedRole =
+      cleanEmail === ADMIN_EMAIL_CANONICAL ? u.role : ('customer' as const);
+    const simpleStatus = resolveSimpleAccountStatus({
+      ...u,
+      email: cleanEmail,
+      role: normalizedRole,
+    });
+    return {
+      ...u,
+      email: cleanEmail,
+      role: normalizedRole,
+      account_status: simpleStatus,
+      // Drop any legacy plaintext reset code during load
+      passwordResetCode: null,
+    };
+  });
+  return {
+    users: loadedUsers,
+    registrationPayments: parsed.registrationPayments || [],
+    deposits: parsed.deposits || [],
+    orders: parsed.orders || [],
+    transactions: parsed.transactions || [],
+    notifications: parsed.notifications || [],
+    loginLogs: parsed.loginLogs || [],
+    supportTickets: parsed.supportTickets || [],
+    supportMessages: parsed.supportMessages || [],
+    newsletterEmails: parsed.newsletterEmails || [],
+    contactSubmissions: parsed.contactSubmissions || [],
+    servicePricing: parsed.servicePricing || {},
+    priceAlerts: parsed.priceAlerts || [],
+    adminLogs: parsed.adminLogs || [],
+    siteSettings: parsed.siteSettings
+      ? { ...fallbackSettings, ...parsed.siteSettings }
+      : fallbackSettings,
+  };
+}
+
 function loadStore(): StoreState {
   const fallbackSettings = defaultSiteSettings();
   try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreState>;
-      const loadedUsers = (parsed.users || []).map((u) => {
-        const normalizedRole =
-          normalizeEmailInput(u.email) === ADMIN_EMAIL_CANONICAL
-            ? u.role
-            : ('customer' as const);
-        const simpleStatus = resolveSimpleAccountStatus({ ...u, role: normalizedRole });
-        return {
-          ...u,
-          role: normalizedRole,
-          account_status: simpleStatus,
-        };
-      });
-      return {
-        users: loadedUsers,
-        registrationPayments: parsed.registrationPayments || [],
-        deposits: parsed.deposits || [],
-        orders: parsed.orders || [],
-        transactions: parsed.transactions || [],
-        notifications: parsed.notifications || [],
-        loginLogs: parsed.loginLogs || [],
-        supportTickets: parsed.supportTickets || [],
-        supportMessages: parsed.supportMessages || [],
-        newsletterEmails: parsed.newsletterEmails || [],
-        contactSubmissions: parsed.contactSubmissions || [],
-        servicePricing: parsed.servicePricing || {},
-        priceAlerts: parsed.priceAlerts || [],
-        adminLogs: parsed.adminLogs || [],
-        siteSettings: parsed.siteSettings
-          ? { ...fallbackSettings, ...parsed.siteSettings }
-          : fallbackSettings,
-      };
+    const primary = parseStoreFile(STORE_PATH);
+    if (primary) {
+      return primary;
     }
   } catch (err) {
-    console.warn('Could not read local JWT store, initializing fresh state:', err);
+    console.error('[STORE] Primary store read/parse failed, attempting backup recovery:', err);
+  }
+  try {
+    const backup = parseStoreFile(STORE_BACKUP_PATH);
+    if (backup) {
+      console.warn('[STORE] Recovered persistent store from backup file:', STORE_BACKUP_PATH);
+      return backup;
+    }
+  } catch (backupErr) {
+    console.error('[STORE] Backup store recovery failed:', backupErr);
   }
   return {
     users: [],
@@ -439,11 +555,11 @@ function loadStore(): StoreState {
 
 const store: StoreState = loadStore();
 
-// Optionally bootstrap admin account from runtime Secrets if configured (never hardcoded)
+// Optionally bootstrap or sync admin account from runtime Secrets if configured (never hardcoded)
 if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.length >= 8) {
-  const existingAdmin = store.users.find((u) => u.email === ADMIN_EMAIL_CANONICAL);
+  const now = new Date().toISOString();
+  const existingAdmin = store.users.find((u) => normalizeEmailInput(u.email) === ADMIN_EMAIL_CANONICAL);
   if (!existingAdmin) {
-    const now = new Date().toISOString();
     store.users.push({
       uid: `jwt_${crypto.randomUUID().replace(/-/g, '')}`,
       fullName: 'BlueWhale Administrator',
@@ -455,6 +571,7 @@ if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.length >= 8) {
       role: 'admin',
       status: 'Approved',
       account_status: 'approved',
+      payment_status: 'verified',
       isVerified: true,
       emailVerificationCode: '000000',
       passwordResetCode: null,
@@ -469,6 +586,22 @@ if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.length >= 8) {
       createdAt: now,
       updatedAt: now,
     });
+    saveStore();
+  } else {
+    const matchesEnv =
+      existingAdmin.passwordHash && bcrypt.compareSync(process.env.ADMIN_PASSWORD, existingAdmin.passwordHash);
+    if (!matchesEnv || existingAdmin.role !== 'admin' || existingAdmin.account_status !== 'approved') {
+      existingAdmin.passwordHash = bcrypt.hashSync(process.env.ADMIN_PASSWORD, 12);
+      existingAdmin.role = 'admin';
+      existingAdmin.status = 'Approved';
+      existingAdmin.account_status = 'approved';
+      existingAdmin.payment_status = 'verified';
+      existingAdmin.registrationPaymentStatus = 'Approved';
+      existingAdmin.isVerified = true;
+      existingAdmin.approvedAt = existingAdmin.approvedAt || now;
+      existingAdmin.updatedAt = now;
+      saveStore();
+    }
   }
 }
 
@@ -501,13 +634,73 @@ function appendAdminLog(params: {
 }
 
 function saveStore(): void {
+  const tmpPath = path.join(
+    DATA_DIR,
+    `.bluewhale-jwt-store.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf8');
+    const serialized = JSON.stringify(store, null, 2);
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, serialized, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (fs.existsSync(STORE_PATH)) {
+      try {
+        fs.copyFileSync(STORE_PATH, STORE_BACKUP_PATH);
+      } catch (copyErr) {
+        console.warn('[STORE] Could not refresh backup store copy:', copyErr);
+      }
+    }
+    fs.renameSync(tmpPath, STORE_PATH);
   } catch (err) {
-    console.warn('Unable to persist local JWT store to disk:', err);
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    console.error('[STORE] FATAL: Failed to persist store to disk:', err);
+    throw new Error('Persistent storage write failed.');
+  }
+}
+
+async function sendPasswordResetEmailIfConfigured(params: {
+  toEmail: string;
+  fullName: string;
+  resetCode: string;
+}): Promise<boolean> {
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  const emailFrom = (process.env.EMAIL_FROM || '').trim();
+  if (!resendApiKey || !emailFrom) {
+    return false;
+  }
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: emailFrom,
+        to: [params.toEmail],
+        subject: 'BlueWhale Markethub — Password Reset Code',
+        text: `Hello ${params.fullName || 'Member'},\n\nUse this 6-digit verification code to reset your BlueWhale Markethub password (expires in 15 minutes): ${params.resetCode}\n\nIf you did not request this reset, you can safely ignore this email.`,
+      }),
+    });
+    if (!resp.ok) {
+      logAuthEvent('RESET_EMAIL', `PROVIDER_HTTP_${resp.status}`, params.toEmail);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    logAuthEvent('RESET_EMAIL', 'PROVIDER_NETWORK_ERROR', params.toEmail, String(err));
+    return false;
   }
 }
 
@@ -668,8 +861,14 @@ function parseDeviceLabel(userAgent: string): string {
 
 function sanitizeUser(user: JwtUserRecord) {
   const simpleStatus = resolveSimpleAccountStatus(user);
+  const paymentStatus = resolveSimplePaymentStatus(user);
+  const verificationState = resolveVerificationState(user);
+  const dashboardAccess =
+    isExclusiveJwtAdminUser(user) ||
+    (simpleStatus === 'approved' && paymentStatus === 'verified');
   return {
     uid: user.uid,
+    authProvider: user.authProvider || (user.passwordHash ? 'password' : 'google'),
     fullName: user.fullName,
     username: user.username,
     email: user.email,
@@ -678,6 +877,9 @@ function sanitizeUser(user: JwtUserRecord) {
     role: user.role,
     status: user.status,
     account_status: simpleStatus,
+    payment_status: paymentStatus,
+    verification_state: verificationState,
+    dashboard_access: dashboardAccess,
     isVerified: user.isVerified,
     walletBalance: user.walletBalance,
     totalDeposits: user.totalDeposits,
@@ -705,6 +907,17 @@ interface JwtPayload {
   uid: string;
   email: string;
   role: 'customer' | 'admin';
+  purpose?: 'session' | 'registration_payment';
+}
+
+function createRegistrationPaymentToken(user: JwtUserRecord): string {
+  const payload: JwtPayload = {
+    uid: user.uid,
+    email: user.email,
+    role: user.role,
+    purpose: 'registration_payment',
+  };
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: '2h' });
 }
 
 interface AuthedRequest extends Request {
@@ -754,6 +967,14 @@ function requireJwtAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   }
   try {
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
+    if (decoded.purpose === 'registration_payment') {
+      const cleanPath = (req.originalUrl || req.path || '').split('?')[0];
+      if (cleanPath !== '/api/jwt/registration-payment' || req.method !== 'POST') {
+        return res.status(403).json({
+          error: 'Registration payment token can only be used to submit registration fee payment proof.',
+        });
+      }
+    }
     const user = store.users.find((u) => u.uid === decoded.uid);
     if (!user) {
       return res.status(401).json({ error: 'Session no longer valid' });
@@ -1394,7 +1615,15 @@ async function startServer() {
       return res.status(400).json({ error: 'Password must be at least 8 characters.' });
     }
     const cleanEmail = normalizeEmailInput(email);
-    if (store.users.some((u) => u.email === cleanEmail)) {
+    const existingByEmail = store.users.find((u) => normalizeEmailInput(u.email) === cleanEmail);
+    if (existingByEmail) {
+      if (!existingByEmail.passwordHash) {
+        logAuthEvent('REGISTER', 'DUPLICATE_OAUTH_EMAIL', cleanEmail);
+        return res.status(409).json({
+          error: 'An account with this email is already registered with Google Sign-In. Please click "Continue with Google" to sign in.',
+        });
+      }
+      logAuthEvent('REGISTER', 'DUPLICATE_EMAIL', cleanEmail);
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
     if (store.users.some((u) => u.username.toLowerCase() === username.trim().toLowerCase())) {
@@ -1409,6 +1638,7 @@ async function startServer() {
 
     const user: JwtUserRecord = {
       uid,
+      authProvider: 'password',
       fullName: resolvedFullName.slice(0, 100),
       username: username.trim().slice(0, 40),
       email: cleanEmail,
@@ -1418,6 +1648,7 @@ async function startServer() {
       role: isBootstrappedAdmin ? 'admin' : 'customer',
       status: isBootstrappedAdmin ? 'Approved' : 'Pending Payment',
       account_status: isBootstrappedAdmin ? 'approved' : 'pending',
+      payment_status: isBootstrappedAdmin ? 'verified' : 'unpaid',
       isVerified: isBootstrappedAdmin,
       emailVerificationCode: verificationCode,
       passwordResetCode: null,
@@ -1442,23 +1673,39 @@ async function startServer() {
       subject: 'Welcome to BlueWhale Markethub',
       body: isBootstrappedAdmin
         ? `Welcome ${user.fullName}! Your BlueWhale Markethub administrator account is active.`
-        : `Welcome ${user.fullName}! Your account (@${user.username}) has been submitted for review and approval by our administration team. You will be able to log in once your account has been approved.`,
+        : `Welcome ${user.fullName}! Your account (@${user.username}) has been created. Please complete the $${REGISTRATION_FEE_USD} USD registration fee payment so our administration team can verify and activate your account.`,
       category: 'registration',
       read: false,
       createdAt: now,
     };
     store.notifications.unshift(welcomeNotif);
 
-    saveStore();
+    try {
+      saveStore();
+    } catch {
+      // Roll back in-memory mutations so failed writes never pretend account creation succeeded
+      const userIdx = store.users.findIndex((u) => u.uid === uid);
+      if (userIdx !== -1) store.users.splice(userIdx, 1);
+      const notifIdx = store.notifications.findIndex((n) => n.id === welcomeNotif.id);
+      if (notifIdx !== -1) store.notifications.splice(notifIdx, 1);
+      logAuthEvent('REGISTER', 'PERSISTENCE_ERROR', cleanEmail);
+      return res.status(500).json({
+        error: 'We could not save your account to persistent storage right now. Please try again.',
+      });
+    }
+    logAuthEvent('REGISTER', 'REGISTER_SUCCESS', cleanEmail, `role=${user.role}`);
 
     if (!isBootstrappedAdmin) {
       clearSessionCookie(req, res);
       return res.status(201).json({
         registered: true,
         requiresApproval: true,
+        requiresPayment: true,
         account_status: 'pending',
-        message:
-          'Registration Successful\n\nYour account has been submitted for review and approval by our administration team.\n\nYou will be able to log in once your account has been approved.',
+        payment_status: 'unpaid',
+        registrationFeeUsd: REGISTRATION_FEE_USD,
+        registrationPaymentToken: createRegistrationPaymentToken(user),
+        message: `Account created. Please complete your $${REGISTRATION_FEE_USD} USD registration fee payment to submit your account for verification.`,
         user: sanitizeUser(user),
         verificationPreviewCode: verificationCode,
         emailDispatch: welcomeNotif,
@@ -1506,22 +1753,67 @@ async function startServer() {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
     const cleanEmail = normalizeEmailInput(email);
-    const user = store.users.find((u) => u.email === cleanEmail);
+    const user = store.users.find((u) => normalizeEmailInput(u.email) === cleanEmail);
     if (!user) {
+      logAuthEvent('LOGIN', 'USER_NOT_FOUND', cleanEmail);
       return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (!user.passwordHash) {
+      logAuthEvent('LOGIN', 'OAUTH_ONLY_ACCOUNT', cleanEmail);
+      return res.status(401).json({
+        error: 'This email is registered with Google Sign-In. Click "Continue with Google" above to sign in.',
+      });
     }
 
     const match = await bcrypt.compare(password, user.passwordHash);
     if (!match) {
+      logAuthEvent('LOGIN', 'PASSWORD_MISMATCH', cleanEmail);
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     const accountStatus = resolveSimpleAccountStatus(user);
-    if (!isExclusiveJwtAdminUser(user) && accountStatus !== 'approved') {
+    const paymentStatus = resolveSimplePaymentStatus(user);
+    const verificationState = resolveVerificationState(user);
+    if (!isExclusiveJwtAdminUser(user) && verificationState !== 'approved') {
+      logAuthEvent('LOGIN', `GATE_BLOCKED_${verificationState.toUpperCase()}`, cleanEmail);
       clearSessionCookie(req, res);
+      const canSubmitPayment =
+        accountStatus === 'pending' &&
+        (paymentStatus === 'unpaid' || paymentStatus === 'rejected');
+      const errorMessage =
+        verificationState === 'under_review'
+          ? 'Your payment is being verified by an administrator. You will be able to access the platform once approved.'
+          : canSubmitPayment
+            ? `Please complete your $${REGISTRATION_FEE_USD} USD registration fee payment to activate account review.`
+            : getLoginBlockedMessage(accountStatus);
       return res.status(403).json({
-        error: getLoginBlockedMessage(accountStatus),
+        error: errorMessage,
         account_status: accountStatus,
+        payment_status: paymentStatus,
+        verification_state: verificationState,
+        ...(verificationState === 'under_review'
+          ? {
+              underReview: true,
+              reviewSummary: {
+                email: user.email,
+                fullName: user.fullName,
+                username: user.username,
+                account_status: accountStatus,
+                payment_status: paymentStatus,
+                registrationCrypto: user.registrationCrypto,
+                registrationFeeAmount: user.registrationFeeAmount,
+                registrationTxId: user.registrationTxId,
+                registrationSubmittedAt: user.registrationSubmittedAt,
+              },
+            }
+          : {}),
+        ...(canSubmitPayment
+          ? {
+              canSubmitPayment: true,
+              registrationFeeUsd: REGISTRATION_FEE_USD,
+              registrationPaymentToken: createRegistrationPaymentToken(user),
+            }
+          : {}),
       });
     }
 
@@ -1530,6 +1822,7 @@ async function startServer() {
         return res.status(202).json({ requires2FA: true, message: 'Enter your 6-digit 2FA code.' });
       }
       if (!verifyTotpCode(user.twoFactorSecret, twoFactorCode)) {
+        logAuthEvent('LOGIN', 'INVALID_2FA', cleanEmail);
         return res.status(401).json({ error: 'Invalid 2FA verification code.' });
       }
     }
@@ -1558,6 +1851,175 @@ async function startServer() {
     return res.json({ token, user: sanitizeUser(user) });
   });
 
+  app.post('/api/auth/google-sync', verifyCsrf, async (req: Request, res: Response) => {
+    const { idToken, fullName, username, country, phoneNumber } = req.body as {
+      idToken?: string;
+      fullName?: string;
+      username?: string;
+      country?: string;
+      phoneNumber?: string;
+    };
+
+    if (!idToken || typeof idToken !== 'string' || idToken.length > 4096) {
+      return res.status(400).json({ error: 'Valid Google Firebase ID token is required.' });
+    }
+    if (!FIREBASE_WEB_API_KEY) {
+      return res.status(503).json({ error: 'Firebase verification configuration is unavailable.' });
+    }
+
+    let verifiedUid = '';
+    let verifiedEmail = '';
+    let verifiedEmailFlag = false;
+    let verifiedDisplayName = '';
+
+    try {
+      const verifyResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+        },
+      );
+      if (!verifyResp.ok) {
+        return res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+      }
+      const verifyPayload = (await verifyResp.json()) as {
+        users?: Array<{
+          localId?: string;
+          email?: string;
+          emailVerified?: boolean;
+          displayName?: string;
+        }>;
+      };
+      const fbAccount = verifyPayload.users?.[0];
+      if (!fbAccount?.localId || !fbAccount?.email) {
+        return res.status(401).json({ error: 'Google account credentials could not be verified.' });
+      }
+      verifiedUid = String(fbAccount.localId).trim();
+      verifiedEmail = normalizeEmailInput(String(fbAccount.email));
+      verifiedEmailFlag = Boolean(fbAccount.emailVerified);
+      verifiedDisplayName = String(fbAccount.displayName || '').trim();
+    } catch {
+      return res.status(502).json({ error: 'Unable to verify Google authentication token.' });
+    }
+
+    const now = new Date().toISOString();
+    const isBootstrappedAdmin = verifiedEmail === ADMIN_EMAIL_CANONICAL && verifiedEmailFlag;
+    let user = store.users.find(
+      (u) => u.firebaseUid === verifiedUid || normalizeEmailInput(u.email) === verifiedEmail,
+    );
+    let isNewRegistration = false;
+
+    if (!user) {
+      isNewRegistration = true;
+      const baseName =
+        (fullName || verifiedDisplayName || '').trim().slice(0, 100) || 'BlueWhale Member';
+      const rawUser =
+        (username || verifiedEmail.split('@')[0] || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_.-]/g, '')
+          .slice(0, 32) || `bw_${verifiedUid.slice(0, 8)}`;
+      const baseUsername =
+        rawUser.length >= 2 ? rawUser : `${rawUser}_${verifiedUid.slice(0, 6)}`.slice(0, 32);
+      const uniqueUsername = store.users.some(
+        (u) => u.username.toLowerCase() === baseUsername.toLowerCase(),
+      )
+        ? `${baseUsername.slice(0, 30)}_${verifiedUid.slice(0, 5)}`
+        : baseUsername;
+      const cleanCountry =
+        typeof country === 'string' && country.trim().length >= 2
+          ? country.trim().slice(0, 64)
+          : 'United States';
+      const cleanPhone =
+        typeof phoneNumber === 'string' && phoneNumber.trim().length >= 3
+          ? phoneNumber.trim().slice(0, 32)
+          : '+1-555-0100';
+
+      user = {
+        uid: verifiedUid,
+        firebaseUid: verifiedUid,
+        authProvider: 'google',
+        fullName: baseName,
+        username: uniqueUsername,
+        email: verifiedEmail,
+        passwordHash: '',
+        country: cleanCountry,
+        phoneNumber: cleanPhone,
+        role: isBootstrappedAdmin ? 'admin' : 'customer',
+        status: isBootstrappedAdmin ? 'Approved' : 'Pending Payment',
+        account_status: isBootstrappedAdmin ? 'approved' : 'pending',
+        isVerified: isBootstrappedAdmin || verifiedEmailFlag,
+        emailVerificationCode: '000000',
+        passwordResetCode: null,
+        walletBalance: 0,
+        totalDeposits: 0,
+        totalPurchases: 0,
+        twoFactorEnabled: false,
+        twoFactorSecret: null,
+        registrationPaymentStatus: isBootstrappedAdmin ? 'Approved' : 'Unpaid',
+        approvedAt: isBootstrappedAdmin ? now : undefined,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.users.push(user);
+
+      store.notifications.unshift({
+        id: `notif_${crypto.randomUUID().replace(/-/g, '')}`,
+        userId: user.uid,
+        recipientEmail: verifiedEmail,
+        subject: 'Welcome to BlueWhale Markethub',
+        body: isBootstrappedAdmin
+          ? `Welcome ${user.fullName}! Your BlueWhale Markethub administrator account is active.`
+          : `Welcome ${user.fullName}! Your Google registration (@${user.username}) has been recorded and is awaiting verification and administrator approval.`,
+        category: 'registration',
+        read: false,
+        createdAt: now,
+      });
+    } else {
+      user.firebaseUid = verifiedUid;
+      if (!user.authProvider) {
+        user.authProvider = user.passwordHash ? 'password' : 'google';
+      }
+      if (isBootstrappedAdmin) {
+        user.role = 'admin';
+        user.status = 'Approved';
+        user.account_status = 'approved';
+        user.isVerified = true;
+        user.registrationPaymentStatus = 'Approved';
+      }
+      user.lastLoginAt = now;
+      user.updatedAt = now;
+    }
+
+    const recentGoogleLog = store.loginLogs.find(
+      (l) =>
+        l.userId === user!.uid &&
+        l.authMethod === 'Google OAuth' &&
+        Date.now() - Date.parse(l.createdAt) < 10_000,
+    );
+    if (!recentGoogleLog) {
+      const ipAddress = getClientIp(req);
+      const userAgent = String(req.headers['user-agent'] || 'Unknown').slice(0, 240);
+      store.loginLogs.unshift({
+        id: `log_${crypto.randomUUID().replace(/-/g, '')}`,
+        userId: user.uid,
+        ipAddress,
+        userAgent,
+        deviceLabel: parseDeviceLabel(userAgent),
+        authMethod: 'Google OAuth',
+        createdAt: now,
+      });
+    }
+
+    saveStore();
+    return res.status(isNewRegistration ? 201 : 200).json({
+      user: sanitizeUser(user),
+      isNewRegistration,
+    });
+  });
+
   app.post('/api/auth/verify-email', verifyCsrf, requireJwtAuth, (req: AuthedRequest, res: Response) => {
     const { code } = req.body as { code?: string };
     const user = req.jwtUser!;
@@ -1570,59 +2032,193 @@ async function startServer() {
     return res.json({ user: sanitizeUser(user) });
   });
 
-  app.post('/api/auth/forgot-password', verifyCsrf, (req: Request, res: Response) => {
+  app.post('/api/auth/forgot-password', verifyCsrf, async (req: Request, res: Response) => {
     const { email } = req.body as { email?: string };
-    if (!email) {
+    if (!email || typeof email !== 'string' || !email.trim()) {
       return res.status(400).json({ error: 'Email address is required.' });
     }
-    const cleanEmail = email.trim().toLowerCase();
-    const user = store.users.find((u) => u.email === cleanEmail);
+    const cleanEmail = normalizeEmailInput(email);
+    const user = store.users.find((u) => normalizeEmailInput(u.email) === cleanEmail);
+
+    // Always return the identical non-enumerating response whether user exists, is OAuth-only, or is admin
+    const genericResponse = {
+      dispatched: true,
+      message: GENERIC_RESET_MESSAGE,
+    };
+
     if (!user) {
-      return res.json({
-        dispatched: true,
-        message: 'If that email exists, a password reset code has been sent.',
-      });
+      logAuthEvent('FORGOT_PASSWORD', 'USER_NOT_FOUND', cleanEmail);
+      return res.json(genericResponse);
     }
+    if (isExclusiveJwtAdminUser(user) || cleanEmail === ADMIN_EMAIL_CANONICAL) {
+      // Admin password management stays strictly server-side via environment/config
+      logAuthEvent('FORGOT_PASSWORD', 'RESET_ADMIN_SKIPPED', cleanEmail);
+      return res.json(genericResponse);
+    }
+    if (!user.passwordHash) {
+      logAuthEvent('FORGOT_PASSWORD', 'OAUTH_ONLY_ACCOUNT', cleanEmail);
+      return res.json(genericResponse);
+    }
+
     const resetCode = String(crypto.randomInt(100000, 999999));
-    user.passwordResetCode = resetCode;
-    const now = new Date().toISOString();
+    const prevHash = user.passwordResetCodeHash;
+    const prevExpiry = user.passwordResetExpiresAt;
+    const prevAttempts = user.passwordResetAttempts;
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + RESET_CODE_TTL_MS).toISOString();
+
+    user.passwordResetCode = null;
+    user.passwordResetCodeHash = hashResetCode(user.uid, cleanEmail, resetCode);
+    user.passwordResetExpiresAt = expiresIso;
+    user.passwordResetAttempts = 0;
+
     const resetNotif: NotificationRecord = {
       id: `notif_${crypto.randomUUID().replace(/-/g, '')}`,
       userId: user.uid,
       recipientEmail: cleanEmail,
       subject: 'Reset Your Password',
-      body: `We received a request to reset your BlueWhale Markethub password. Use verification code ${resetCode} to set a new password.`,
+      body: 'A password reset was requested for your BlueWhale Markethub account. Use the 6-digit code sent to your email within 15 minutes.',
       category: 'security',
       read: false,
-      createdAt: now,
+      createdAt: nowIso,
     };
     store.notifications.unshift(resetNotif);
-    saveStore();
-    return res.json({
-      dispatched: true,
-      resetPreviewCode: resetCode,
-      emailDispatch: resetNotif,
-      message: 'Password reset instructions generated.',
+
+    try {
+      saveStore();
+    } catch {
+      user.passwordResetCodeHash = prevHash;
+      user.passwordResetExpiresAt = prevExpiry;
+      user.passwordResetAttempts = prevAttempts;
+      const notifIdx = store.notifications.findIndex((n) => n.id === resetNotif.id);
+      if (notifIdx !== -1) store.notifications.splice(notifIdx, 1);
+      logAuthEvent('FORGOT_PASSWORD', 'PERSISTENCE_ERROR', cleanEmail);
+      return res.status(500).json({ error: 'Unable to process reset request right now. Please try again.' });
+    }
+
+    const sentViaEmail = await sendPasswordResetEmailIfConfigured({
+      toEmail: cleanEmail,
+      fullName: user.fullName,
+      resetCode,
     });
+    logAuthEvent(
+      'FORGOT_PASSWORD',
+      sentViaEmail ? 'RESET_EMAIL_SENT' : 'RESET_STORED_NO_EMAIL_PROVIDER',
+      cleanEmail,
+    );
+
+    return res.json(genericResponse);
   });
 
   app.post('/api/auth/reset-password', verifyCsrf, async (req: Request, res: Response) => {
-    const { email, code, newPassword } = req.body as {
+    const { email, code, newPassword, confirmPassword } = req.body as {
       email?: string;
       code?: string;
       newPassword?: string;
+      confirmPassword?: string;
     };
-    if (!email || !code || !newPassword || newPassword.length < 8) {
-      return res.status(400).json({ error: 'Valid email, reset code, and 8+ character password are required.' });
+    if (!email || !code || !newPassword) {
+      return res.status(400).json({
+        error: 'Valid email, reset code, and new password are required.',
+      });
     }
-    const user = store.users.find((u) => u.email === email.trim().toLowerCase());
-    if (!user || !user.passwordResetCode || user.passwordResetCode !== code.trim()) {
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+    }
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'New password and confirmation do not match.' });
+    }
+
+    const cleanEmail = normalizeEmailInput(email);
+    const cleanCode = String(code).trim();
+    const user = store.users.find((u) => normalizeEmailInput(u.email) === cleanEmail);
+
+    if (!user || isExclusiveJwtAdminUser(user) || cleanEmail === ADMIN_EMAIL_CANONICAL || !user.passwordHash) {
+      logAuthEvent('RESET_PASSWORD', 'INVALID_OR_DISALLOWED_ACCOUNT', cleanEmail);
       return res.status(400).json({ error: 'Invalid or expired reset code.' });
     }
+    if (!user.passwordResetCodeHash || !user.passwordResetExpiresAt) {
+      logAuthEvent('RESET_PASSWORD', 'NO_ACTIVE_RESET', cleanEmail);
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+    if (Date.now() > Date.parse(user.passwordResetExpiresAt)) {
+      user.passwordResetCode = null;
+      user.passwordResetCodeHash = null;
+      user.passwordResetExpiresAt = null;
+      user.passwordResetAttempts = 0;
+      try {
+        saveStore();
+      } catch {
+        // Ignore non-fatal cleanup error
+      }
+      logAuthEvent('RESET_PASSWORD', 'RESET_EXPIRED', cleanEmail);
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+
+    const attempts = Number(user.passwordResetAttempts || 0);
+    if (attempts >= RESET_MAX_ATTEMPTS) {
+      user.passwordResetCode = null;
+      user.passwordResetCodeHash = null;
+      user.passwordResetExpiresAt = null;
+      user.passwordResetAttempts = 0;
+      try {
+        saveStore();
+      } catch {
+        // Ignore cleanup error
+      }
+      logAuthEvent('RESET_PASSWORD', 'RESET_RATE_LOCKED', cleanEmail);
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+
+    const providedHash = Buffer.from(hashResetCode(user.uid, cleanEmail, cleanCode), 'hex');
+    const storedHash = Buffer.from(user.passwordResetCodeHash, 'hex');
+    const codeMatches =
+      providedHash.length === storedHash.length &&
+      crypto.timingSafeEqual(providedHash, storedHash);
+
+    if (!codeMatches) {
+      user.passwordResetAttempts = attempts + 1;
+      if (user.passwordResetAttempts >= RESET_MAX_ATTEMPTS) {
+        user.passwordResetCodeHash = null;
+        user.passwordResetExpiresAt = null;
+        user.passwordResetAttempts = 0;
+      }
+      try {
+        saveStore();
+      } catch {
+        // Non-fatal
+      }
+      logAuthEvent('RESET_PASSWORD', 'RESET_INVALID_CODE', cleanEmail);
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+
+    const prevPasswordHash = user.passwordHash;
+    const prevResetHash = user.passwordResetCodeHash;
+    const prevResetExpiry = user.passwordResetExpiresAt;
+    const prevResetAttempts = user.passwordResetAttempts;
+    const prevUpdatedAt = user.updatedAt;
+
+    // Update password hash ONLY — preserve account_status, payment_status, status, and approval gates!
     user.passwordHash = await bcrypt.hash(newPassword, 12);
     user.passwordResetCode = null;
+    user.passwordResetCodeHash = null;
+    user.passwordResetExpiresAt = null;
+    user.passwordResetAttempts = 0;
     user.updatedAt = new Date().toISOString();
-    saveStore();
+
+    try {
+      saveStore();
+    } catch {
+      user.passwordHash = prevPasswordHash;
+      user.passwordResetCodeHash = prevResetHash;
+      user.passwordResetExpiresAt = prevResetExpiry;
+      user.passwordResetAttempts = prevResetAttempts;
+      user.updatedAt = prevUpdatedAt;
+      logAuthEvent('RESET_PASSWORD', 'PERSISTENCE_ERROR', cleanEmail);
+      return res.status(500).json({ error: 'Unable to save your new password right now. Please try again.' });
+    }
+
+    logAuthEvent('RESET_PASSWORD', 'RESET_COMPLETED', cleanEmail);
     return res.json({ success: true });
   });
 
@@ -1691,6 +2287,9 @@ async function startServer() {
       newPassword?: string;
     };
     const user = req.jwtUser!;
+    if (!user.passwordHash) {
+      return res.status(400).json({ error: 'This account uses Google Sign-In and does not have a local password.' });
+    }
     if (!currentPassword || !newPassword || newPassword.length < 8) {
       return res.status(400).json({ error: 'Current password and new 8+ character password required.' });
     }
@@ -1740,7 +2339,7 @@ async function startServer() {
 
     const { amount, currency, txId, receiptDataUrl, receiptFileName } = req.body as {
       amount?: number;
-      currency?: 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+      currency?: 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
       txId?: string;
       receiptDataUrl?: string;
       receiptFileName?: string;
@@ -1798,9 +2397,27 @@ async function startServer() {
       createdAt: now,
       updatedAt: now,
     };
+    const prevUserSnapshot = {
+      status: user.status,
+      account_status: user.account_status,
+      payment_status: user.payment_status,
+      registrationPaymentStatus: user.registrationPaymentStatus,
+      registrationPaymentId: user.registrationPaymentId,
+      registrationTxId: user.registrationTxId,
+      registrationCrypto: user.registrationCrypto,
+      registrationFeeAmount: user.registrationFeeAmount,
+      registrationReceiptDataUrl: user.registrationReceiptDataUrl,
+      registrationReceiptFileName: user.registrationReceiptFileName,
+      registrationSubmittedAt: user.registrationSubmittedAt,
+      rejectionReason: user.rejectionReason,
+      updatedAt: user.updatedAt,
+    };
+
     store.registrationPayments.unshift(record);
 
     user.status = 'Pending Payment';
+    user.account_status = 'pending';
+    user.payment_status = 'pending_verification';
     user.registrationPaymentStatus = 'Pending Review';
     user.registrationPaymentId = paymentId;
     user.registrationTxId = cleanTxId;
@@ -1817,18 +2434,33 @@ async function startServer() {
       userId: user.uid,
       recipientEmail: user.email,
       subject: 'Registration Payment Submitted',
-      body: `We received your $${cleanAmount.toFixed(2)} ${wallet.name} registration payment (TXID: ${cleanTxId}). Your registration payment is currently awaiting administrator approval.`,
+      body: `We received your $${cleanAmount.toFixed(2)} ${wallet.name} registration payment (TXID: ${cleanTxId}). Your payment is under review. Dashboard access will be activated after payment verification.`,
       category: 'registration_payment',
       read: false,
       createdAt: now,
     };
     store.notifications.unshift(notif);
-    saveStore();
+
+    try {
+      saveStore();
+    } catch {
+      const payIdx = store.registrationPayments.findIndex((p) => p.id === paymentId);
+      if (payIdx !== -1) store.registrationPayments.splice(payIdx, 1);
+      const notifIdx = store.notifications.findIndex((n) => n.id === notif.id);
+      if (notifIdx !== -1) store.notifications.splice(notifIdx, 1);
+      Object.assign(user, prevUserSnapshot);
+      logAuthEvent('REGISTRATION_PAYMENT', 'PERSISTENCE_ERROR', user.email);
+      return res.status(500).json({
+        error: 'We could not save your payment proof to persistent storage right now. Please try again.',
+      });
+    }
+    logAuthEvent('REGISTRATION_PAYMENT', 'SUBMITTED_UNDER_REVIEW', user.email);
 
     return res.status(201).json({
       payment: record,
       user: sanitizeUser(user),
       notification: notif,
+      message: 'Your payment is under review. Dashboard access will be activated after payment verification.',
     });
   });
 
@@ -1836,7 +2468,7 @@ async function startServer() {
     const user = req.jwtUser!;
     const { amount, currency, txHash, receiptUrl, receiptDataUrl, receiptFileName } = req.body as {
       amount?: number;
-      currency?: 'BTC' | 'ETH' | 'USDT_ERC20' | 'USDT_TRC20';
+      currency?: 'USDT_TRC20' | 'BTC' | 'SOL' | 'ETH' | 'USDT_ERC20';
       txHash?: string;
       receiptUrl?: string;
       receiptDataUrl?: string;
@@ -2265,6 +2897,7 @@ async function startServer() {
 
     let notif: NotificationRecord | undefined;
     if (decision === 'Approved') {
+      target.payment_status = 'verified';
       target.registrationPaymentStatus = 'Approved';
       target.isVerified = true;
       target.approvedAt = now;
@@ -2291,6 +2924,7 @@ async function startServer() {
         (rejectionReason || 'Your registration was not approved. Please contact support.')
           .trim()
           .slice(0, 500);
+      target.payment_status = 'rejected';
       target.registrationPaymentStatus = 'Rejected';
       target.rejectedAt = now;
       target.rejectionReason = reason;
@@ -2389,8 +3023,17 @@ async function startServer() {
       if (nextSimple === 'approved') {
         target.approvedAt = target.approvedAt || now;
         target.isVerified = true;
+        target.payment_status = 'verified';
         target.registrationPaymentStatus = 'Approved';
         target.rejectionReason = undefined;
+        const pendingRegPay = store.registrationPayments.find(
+          (p) => p.userId === target.uid && p.status === 'Pending',
+        );
+        if (pendingRegPay) {
+          pendingRegPay.status = 'Approved';
+          pendingRegPay.reviewedAt = now;
+          pendingRegPay.updatedAt = now;
+        }
         if (previousSimple !== 'approved') {
           notif = {
             id: `notif_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -2406,6 +3049,7 @@ async function startServer() {
         }
       } else if (nextSimple === 'rejected') {
         target.rejectedAt = now;
+        target.payment_status = 'rejected';
         target.registrationPaymentStatus = 'Rejected';
         notif = {
           id: `notif_${crypto.randomUUID().replace(/-/g, '')}`,

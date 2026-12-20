@@ -33,7 +33,7 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerifiedEmail() && request.auth.token.email == 'johnblessing9977@gmail.com';
+      return isVerifiedEmail() && request.auth.token.email.lower() == 'bluewhalemarkethub@gmail.com';
     }
 
     function isApprovedMember() {
@@ -87,7 +87,7 @@ service cloud.firestore {
       && (!('registrationPaymentStatus' in data) || (data.registrationPaymentStatus is string && data.registrationPaymentStatus in ['Unpaid', 'Pending Review', 'Approved', 'Rejected']))
       && (!('registrationPaymentId' in data) || (data.registrationPaymentId is string && data.registrationPaymentId.size() <= 128))
       && (!('registrationTxId' in data) || (data.registrationTxId is string && data.registrationTxId.size() <= 160))
-      && (!('registrationCrypto' in data) || (data.registrationCrypto is string && data.registrationCrypto in ['BTC', 'ETH', 'USDT_ERC20', 'USDT_TRC20']))
+      && (!('registrationCrypto' in data) || (data.registrationCrypto is string && data.registrationCrypto in ['USDT_TRC20', 'BTC', 'SOL', 'ETH', 'USDT_ERC20']))
       && (!('registrationFeeAmount' in data) || ((data.registrationFeeAmount is int || data.registrationFeeAmount is float) && data.registrationFeeAmount >= 0 && data.registrationFeeAmount <= 100000))
       && (!('registrationReceiptDataUrl' in data) || (
         data.registrationReceiptDataUrl is string &&
@@ -134,7 +134,7 @@ service cloud.firestore {
       && data.username is string && data.username.size() >= 1 && data.username.size() <= 40
       && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100
       && (data.amount is int || data.amount is float) && data.amount >= 5 && data.amount <= 100000
-      && data.currency is string && data.currency in ['BTC', 'ETH', 'USDT_ERC20', 'USDT_TRC20']
+      && data.currency is string && data.currency in ['USDT_TRC20', 'BTC', 'SOL', 'ETH', 'USDT_ERC20']
       && data.walletAddress is string && data.walletAddress.size() >= 20 && data.walletAddress.size() <= 128
       && data.txId is string && data.txId.size() >= 8 && data.txId.size() <= 160
       && data.receiptDataUrl is string
@@ -167,7 +167,7 @@ service cloud.firestore {
       && data.username is string && data.username.size() >= 1 && data.username.size() <= 40
       && (!('userName' in data) || (data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100))
       && (data.amount is int || data.amount is float) && data.amount >= 100 && data.amount <= 10000000
-      && data.currency is string && data.currency in ['BTC', 'ETH', 'USDT_ERC20', 'USDT_TRC20']
+      && data.currency is string && data.currency in ['USDT_TRC20', 'BTC', 'SOL', 'ETH', 'USDT_ERC20']
       && data.walletAddress is string && data.walletAddress.size() >= 20 && data.walletAddress.size() <= 128
       && data.txHash is string && data.txHash.size() >= 10 && data.txHash.size() <= 160
       && (!('receiptUrl' in data) || (

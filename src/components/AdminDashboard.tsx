@@ -40,8 +40,11 @@ import { ReceiptPreviewModal, type GenericReceiptPreview } from './ReceiptPrevie
 import {
   ADMIN_EMAIL,
   getDisplayRole,
+  getPaymentStatus,
   getSimpleAccountStatus,
+  getVerificationState,
   normalizeAccountStatus,
+  REGISTRATION_FEE_USD,
   SUPPORT_EMAIL,
   type AccountStatus,
   type AdminLogEntry,
@@ -237,12 +240,13 @@ export function AdminDashboard({
   const openTickets = supportTickets.filter((t) => t.status === 'Open');
   const memberUsers = users.filter((u) => u.role !== 'admin');
   const pendingRegReviewUsers = memberUsers.filter(
-    (u) =>
-      normalizeAccountStatus(u.status) === 'Pending Payment' &&
-      u.registrationPaymentStatus === 'Pending Review',
+    (u) => getVerificationState(u) === 'under_review',
   );
   const pendingPaymentUsers = memberUsers.filter(
-    (u) => normalizeAccountStatus(u.status) === 'Pending Payment',
+    (u) => {
+      const state = getVerificationState(u);
+      return state === 'under_review' || state === 'pending_payment';
+    },
   );
   const totalDepositVolume = approvedDeposits.reduce((sum, d) => sum + d.amount, 0);
   const totalRevenue = orders
@@ -278,15 +282,25 @@ export function AdminDashboard({
 
   const filteredRegistrationUsers = memberUsers
     .filter((u) => {
-      const regState = u.registrationPaymentStatus || 'Unpaid';
+      const payStatus = getPaymentStatus(u);
+      const regState =
+        u.registrationPaymentStatus ||
+        (payStatus === 'pending_verification'
+          ? 'Pending Review'
+          : payStatus === 'verified'
+            ? 'Approved'
+            : payStatus === 'rejected'
+              ? 'Rejected'
+              : 'Unpaid');
       if (regFilter !== 'All' && regState !== regFilter) return false;
       return matchesUserSearch(u);
     })
     .sort((a, b) => {
       const rank = (u: UserAccount) => {
-        if (u.registrationPaymentStatus === 'Pending Review' && normalizeAccountStatus(u.status) === 'Pending Payment') return 0;
-        if (normalizeAccountStatus(u.status) === 'Pending Payment') return 1;
-        if (normalizeAccountStatus(u.status) === 'Rejected') return 2;
+        const state = getVerificationState(u);
+        if (state === 'under_review') return 0;
+        if (state === 'pending_payment') return 1;
+        if (state === 'rejected') return 2;
         return 3;
       };
       return rank(a) - rank(b) || b.createdAt.localeCompare(a.createdAt);
@@ -297,7 +311,8 @@ export function AdminDashboard({
     const receiptFileName = u.registrationReceiptFileName || pay?.receiptFileName;
     const txId = u.registrationTxId || pay?.txId || 'Not submitted';
     const currency = u.registrationCrypto || pay?.currency || 'USDT_TRC20';
-    const amount = u.registrationFeeAmount || pay?.amount || 5;
+    const amount = u.registrationFeeAmount || pay?.amount || REGISTRATION_FEE_USD;
+    const state = getVerificationState(u);
     setPreviewDeposit(null);
     setPreviewGeneric({
       id: pay?.id || u.uid,
@@ -306,7 +321,7 @@ export function AdminDashboard({
       amount,
       currency,
       txId,
-      status: u.registrationPaymentStatus === 'Pending Review' ? 'Pending Review' : normalizeAccountStatus(u.status),
+      status: state === 'under_review' ? 'Pending Review' : normalizeAccountStatus(u.status),
       receiptDataUrl,
       receiptFileName,
       adminNote: u.adminNotes,
@@ -478,7 +493,7 @@ export function AdminDashboard({
                 {pendingRegReviewUsers.length + pendingDeposits.length + openTickets.length}
               </div>
               <div className="mt-1 text-xs text-slate-500">
-                {pendingRegReviewUsers.length} $5 reg · {pendingDeposits.length} deposits · {openTickets.length} tickets
+                {pendingRegReviewUsers.length} under review · {pendingDeposits.length} deposits · {openTickets.length} tickets
               </div>
             </div>
           </div>
@@ -530,7 +545,7 @@ export function AdminDashboard({
                     className="p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 flex items-center justify-between gap-2"
                   >
                     <span>
-                      $5 registration payment awaiting verification for <strong>{u.fullName}</strong> (@{u.username})
+                      ${REGISTRATION_FEE_USD} registration payment under review for <strong>{u.fullName}</strong> (@{u.username})
                     </span>
                     <button
                       type="button"
@@ -585,10 +600,10 @@ export function AdminDashboard({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                $5 Registration Payment Verification Queue
+                ${REGISTRATION_FEE_USD} Registration Payment Verification Queue
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Inspect TXID &amp; uploaded screenshots before unlocking dashboard access. {pendingPaymentUsers.length} account(s) currently pending payment/review.
+                Inspect TXID &amp; uploaded screenshots before approving accounts and unlocking dashboard access. {pendingRegReviewUsers.length} under review · {pendingPaymentUsers.length} total pending.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -630,11 +645,21 @@ export function AdminDashboard({
               {filteredRegistrationUsers.map((u) => {
                 const pay = getUserLatestRegPayment(u);
                 const canonStatus = normalizeAccountStatus(u.status);
-                const regPayStatus = u.registrationPaymentStatus || 'Unpaid';
+                const vState = getVerificationState(u);
+                const payStatus = getPaymentStatus(u);
+                const regPayStatus =
+                  u.registrationPaymentStatus ||
+                  (payStatus === 'pending_verification'
+                    ? 'Pending Review'
+                    : payStatus === 'verified'
+                      ? 'Approved'
+                      : payStatus === 'rejected'
+                        ? 'Rejected'
+                        : 'Unpaid');
                 const hasScreenshot = Boolean(u.registrationReceiptDataUrl || pay?.receiptDataUrl);
                 const txValue = u.registrationTxId || pay?.txId || '';
                 const cryptoUsed = u.registrationCrypto || pay?.currency || 'USDT_TRC20';
-                const feeAmount = u.registrationFeeAmount || pay?.amount || 5;
+                const feeAmount = u.registrationFeeAmount || pay?.amount || REGISTRATION_FEE_USD;
                 const noteVal = noteDrafts[u.uid] ?? u.adminNotes ?? '';
                 const reasonVal =
                   rejectReasonDrafts[u.uid] ??
@@ -644,7 +669,11 @@ export function AdminDashboard({
                 return (
                   <div
                     key={u.uid}
-                    className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                    className={`p-5 rounded-xl bg-white dark:bg-slate-900 border space-y-4 ${
+                      vState === 'under_review'
+                        ? 'border-blue-300 dark:border-blue-800'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
                   >
                     <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
                       <div className="space-y-1">
@@ -655,14 +684,20 @@ export function AdminDashboard({
                           <span className="text-xs text-slate-500 font-mono">@{u.username}</span>
                           <span
                             className={`px-2 py-0.5 text-[11px] font-semibold rounded-md ${
-                              canonStatus === 'Approved'
+                              vState === 'approved'
                                 ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                : canonStatus === 'Rejected' || canonStatus === 'Suspended'
+                                : vState === 'rejected' || vState === 'suspended'
                                   ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                                  : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                  : vState === 'under_review'
+                                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                                    : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
                             }`}
                           >
-                            {canonStatus}
+                            {vState === 'under_review'
+                              ? 'Under Review'
+                              : vState === 'pending_payment'
+                                ? 'Pending Payment'
+                                : canonStatus}
                           </span>
                           <span className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-md">
                             Fee: {regPayStatus}
@@ -1492,7 +1527,7 @@ export function AdminDashboard({
                 Registered User Database ({filteredUsers.length} of {users.length})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Full member records including contact info, registration date, $5 fee TXID &amp; screenshot, approval date, and admin notes.
+                Full member records including contact info, registration date, ${REGISTRATION_FEE_USD} fee TXID &amp; screenshot, approval date, and admin notes.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1538,7 +1573,7 @@ export function AdminDashboard({
                   <tr>
                     <th className="px-4 py-3 font-medium">Member &amp; Contact</th>
                     <th className="px-4 py-3 font-medium">Country &amp; Dates</th>
-                    <th className="px-4 py-3 font-medium">$5 Fee &amp; TXID</th>
+                    <th className="px-4 py-3 font-medium">${REGISTRATION_FEE_USD} Fee &amp; TXID</th>
                     <th className="px-4 py-3 font-medium">Account Status</th>
                     <th className="px-4 py-3 font-medium">Admin Notes</th>
                     <th className="px-4 py-3 font-medium text-right">Balance</th>

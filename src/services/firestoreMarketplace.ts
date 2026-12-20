@@ -162,6 +162,8 @@ export async function fetchFirebaseUserPrivateInfo(
   }
 }
 
+const inFlightProfileSyncs = new Map<string, Promise<UserAccount>>();
+
 export async function ensureFirebaseUserProfile(params: {
   uid: string;
   email: string;
@@ -173,144 +175,184 @@ export async function ensureFirebaseUserProfile(params: {
   userAgent: string;
   deviceLabel: string;
 }): Promise<UserAccount> {
-  const userRef = doc(db, 'users', params.uid);
-  const privateRef = doc(db, 'users', params.uid, 'private', 'info');
+  const existingSync = inFlightProfileSyncs.get(params.uid);
+  if (existingSync) {
+    return existingSync;
+  }
 
-  try {
-    const snap = await getDoc(userRef);
-    const isAdminEmail = params.email.trim().toLowerCase() === ADMIN_EMAIL;
+  const syncPromise = (async (): Promise<UserAccount> => {
+    const userRef = doc(db, 'users', params.uid);
+    const privateRef = doc(db, 'users', params.uid, 'private', 'info');
 
-    if (!snap.exists()) {
-      const batch = writeBatch(db);
-      const cleanName = params.fullName.trim().slice(0, 100) || 'BlueWhale Member';
-      const cleanUsername =
-        params.username.trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) ||
-        `bw_${params.uid.slice(0, 8)}`;
+    const cleanName = (params.fullName || '').trim().slice(0, 100) || 'BlueWhale Member';
+    const rawUsername = (params.username || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_.-]/g, '')
+      .slice(0, 40);
+    const cleanUsername =
+      rawUsername.length >= 2
+        ? rawUsername
+        : rawUsername.length === 1
+          ? `${rawUsername}_${params.uid.slice(0, 6)}`.slice(0, 40)
+          : `bw_${params.uid.slice(0, 8)}`.slice(0, 40);
+    const rawCountry = (params.country || '').trim().slice(0, 64);
+    const cleanCountry = rawCountry.length >= 2 ? rawCountry : 'United States';
+    const rawEmail = (params.email || '').trim().slice(0, 160);
+    const cleanEmail =
+      rawEmail.length >= 3 ? rawEmail : `${params.uid.slice(0, 12)}@bluewhale.local`;
+    const rawPhone = (params.phoneNumber || '').trim().slice(0, 32);
+    const cleanPhone = rawPhone.length >= 3 ? rawPhone : '+1-555-0100';
+    const cleanIp = (params.ipAddress || '').trim().slice(0, 64) || '127.0.0.1';
+    const cleanUa = (params.userAgent || '').trim().slice(0, 240) || 'Browser';
+    const cleanDevice = (params.deviceLabel || '').trim().slice(0, 80) || 'Desktop Browser';
 
-      batch.set(userRef, {
-        uid: params.uid,
-        fullName: cleanName,
-        username: cleanUsername,
-        country: params.country || 'United States',
-        role: isAdminEmail ? 'admin' : 'customer',
-        status: isAdminEmail ? 'Approved' : 'Pending Payment',
-        account_status: isAdminEmail ? 'approved' : 'pending',
-        payment_status: isAdminEmail ? 'verified' : 'unpaid',
-        dashboard_access: isAdminEmail,
-        isVerified: isAdminEmail,
-        walletBalance: 0,
-        totalDeposits: 0,
-        totalPurchases: 0,
-        twoFactorEnabled: false,
-        registrationPaymentStatus: isAdminEmail ? 'Approved' : 'Unpaid',
-        lastLoginAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    try {
+      const snap = await getDoc(userRef);
+      const isAdminEmail = cleanEmail.toLowerCase() === ADMIN_EMAIL;
 
-      batch.set(privateRef, {
-        uid: params.uid,
-        email: params.email.slice(0, 160),
-        phoneNumber: (params.phoneNumber || '+1-555-0100').slice(0, 32),
-        lastLoginIp: params.ipAddress.slice(0, 64),
-        updatedAt: serverTimestamp(),
-      });
+      if (!snap.exists()) {
+        const batch = writeBatch(db);
 
-      const notifId = makeSafeId('notif');
-      batch.set(doc(db, 'notifications', notifId), {
-        id: notifId,
-        userId: params.uid,
-        recipientEmail: params.email.slice(0, 160),
-        subject: 'Welcome to BlueWhale Markethub',
-        body: isAdminEmail
-          ? `Welcome ${cleanName}! Your administrator workspace is active.`
-          : `Welcome ${cleanName}! Your account has been submitted for review and approval by our administration team. You will be able to log in once your account has been approved.`,
-        category: 'registration',
-        read: false,
-        createdAt: serverTimestamp(),
-      });
+        batch.set(userRef, {
+          uid: params.uid,
+          fullName: cleanName,
+          username: cleanUsername,
+          country: cleanCountry,
+          role: isAdminEmail ? 'admin' : 'customer',
+          status: isAdminEmail ? 'Approved' : 'Pending Payment',
+          account_status: isAdminEmail ? 'approved' : 'pending',
+          payment_status: isAdminEmail ? 'verified' : 'unpaid',
+          dashboard_access: isAdminEmail,
+          isVerified: isAdminEmail,
+          walletBalance: 0,
+          totalDeposits: 0,
+          totalPurchases: 0,
+          twoFactorEnabled: false,
+          registrationPaymentStatus: isAdminEmail ? 'Approved' : 'Unpaid',
+          lastLoginAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        batch.set(privateRef, {
+          uid: params.uid,
+          email: cleanEmail,
+          phoneNumber: cleanPhone,
+          lastLoginIp: cleanIp,
+          updatedAt: serverTimestamp(),
+        });
+
+        const notifId = makeSafeId('notif');
+        batch.set(doc(db, 'notifications', notifId), {
+          id: notifId,
+          userId: params.uid,
+          recipientEmail: cleanEmail,
+          subject: 'Welcome to BlueWhale Markethub',
+          body: isAdminEmail
+            ? `Welcome ${cleanName}! Your administrator workspace is active.`
+            : `Welcome ${cleanName}! Your account has been submitted for review and approval by our administration team. You will be able to log in once your account has been approved.`,
+          category: 'registration',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+
+        const logId = makeSafeId('log');
+        batch.set(doc(db, 'loginLogs', logId), {
+          id: logId,
+          userId: params.uid,
+          ipAddress: cleanIp,
+          userAgent: cleanUa,
+          deviceLabel: cleanDevice,
+          authMethod: 'Google OAuth',
+          createdAt: serverTimestamp(),
+        });
+
+        await batch.commit();
+
+        const fresh = await getDoc(userRef);
+        return mapFirestoreUserAccount(fresh.data()!, {
+          email: cleanEmail,
+          phoneNumber: cleanPhone,
+        });
+      }
+
+      const data = snap.data();
+      let email = cleanEmail;
+      let phoneNumber = cleanPhone;
+      try {
+        const privSnap = await getDoc(privateRef);
+        if (privSnap.exists()) {
+          const privData = privSnap.data();
+          email = privData.email || email;
+          phoneNumber = privData.phoneNumber || phoneNumber;
+          await updateDoc(privateRef, {
+            lastLoginIp: cleanIp,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(privateRef, {
+            uid: params.uid,
+            email: cleanEmail,
+            phoneNumber: cleanPhone,
+            lastLoginIp: cleanIp,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
 
       const logId = makeSafeId('log');
-      batch.set(doc(db, 'loginLogs', logId), {
+      await setDoc(doc(db, 'loginLogs', logId), {
         id: logId,
         userId: params.uid,
-        ipAddress: params.ipAddress.slice(0, 64),
-        userAgent: params.userAgent.slice(0, 240),
-        deviceLabel: params.deviceLabel.slice(0, 80),
+        ipAddress: cleanIp,
+        userAgent: cleanUa,
+        deviceLabel: cleanDevice,
         authMethod: 'Google OAuth',
         createdAt: serverTimestamp(),
       });
 
-      await batch.commit();
-
-      const fresh = await getDoc(userRef);
-      return mapFirestoreUserAccount(fresh.data()!, {
-        email: params.email,
-        phoneNumber: params.phoneNumber || '+1-555-0100',
-      });
-    }
-
-    const data = snap.data();
-    let email = params.email;
-    let phoneNumber = params.phoneNumber || '+1-555-0100';
-    try {
-      const privSnap = await getDoc(privateRef);
-      if (privSnap.exists()) {
-        const privData = privSnap.data();
-        email = privData.email || email;
-        phoneNumber = privData.phoneNumber || phoneNumber;
-        await updateDoc(privateRef, {
-          lastLoginIp: params.ipAddress.slice(0, 64),
-          updatedAt: serverTimestamp(),
-        });
+      const userUpdatePayload: Record<string, unknown> = {
+        lastLoginAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (
+        isAdminEmail &&
+        (data.role !== 'admin' ||
+          !data.isVerified ||
+          data.status !== 'Approved' ||
+          data.account_status !== 'approved' ||
+          data.payment_status !== 'verified' ||
+          data.dashboard_access !== true)
+      ) {
+        userUpdatePayload.role = 'admin';
+        userUpdatePayload.status = 'Approved';
+        userUpdatePayload.account_status = 'approved';
+        userUpdatePayload.payment_status = 'verified';
+        userUpdatePayload.dashboard_access = true;
+        userUpdatePayload.isVerified = true;
+        data.role = 'admin';
+        data.status = 'Approved';
+        data.account_status = 'approved';
+        data.payment_status = 'verified';
+        data.dashboard_access = true;
+        data.isVerified = true;
       }
-    } catch {
-      // Non-fatal
+      await updateDoc(userRef, userUpdatePayload);
+      data.lastLoginAt = new Date().toISOString();
+
+      return mapFirestoreUserAccount(data, { email, phoneNumber });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${params.uid}`);
     }
+  })();
 
-    const logId = makeSafeId('log');
-    await setDoc(doc(db, 'loginLogs', logId), {
-      id: logId,
-      userId: params.uid,
-      ipAddress: params.ipAddress.slice(0, 64),
-      userAgent: params.userAgent.slice(0, 240),
-      deviceLabel: params.deviceLabel.slice(0, 80),
-      authMethod: 'Google OAuth',
-      createdAt: serverTimestamp(),
-    });
-
-    const userUpdatePayload: Record<string, unknown> = {
-      lastLoginAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (
-      isAdminEmail &&
-      (data.role !== 'admin' ||
-        !data.isVerified ||
-        data.status !== 'Approved' ||
-        data.account_status !== 'approved' ||
-        data.payment_status !== 'verified' ||
-        data.dashboard_access !== true)
-    ) {
-      userUpdatePayload.role = 'admin';
-      userUpdatePayload.status = 'Approved';
-      userUpdatePayload.account_status = 'approved';
-      userUpdatePayload.payment_status = 'verified';
-      userUpdatePayload.dashboard_access = true;
-      userUpdatePayload.isVerified = true;
-      data.role = 'admin';
-      data.status = 'Approved';
-      data.account_status = 'approved';
-      data.payment_status = 'verified';
-      data.dashboard_access = true;
-      data.isVerified = true;
-    }
-    await updateDoc(userRef, userUpdatePayload);
-    data.lastLoginAt = new Date().toISOString();
-
-    return mapFirestoreUserAccount(data, { email, phoneNumber });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${params.uid}`);
+  inFlightProfileSyncs.set(params.uid, syncPromise);
+  try {
+    return await syncPromise;
+  } finally {
+    inFlightProfileSyncs.delete(params.uid);
   }
 }
 
@@ -1094,15 +1136,86 @@ export async function adminReviewFirebaseRegistration(params: {
   adminUser?: { uid: string; email: string };
 }): Promise<void> {
   if (params.decision === 'Approved') {
-    await adminApproveFirebaseUser({
-      userId: params.userId,
-      userEmail: params.userEmail,
-      fullName: params.fullName,
-      username: params.username,
-      adminNotes: params.adminNotes,
-      adminUser: params.adminUser,
-    });
-    return;
+    try {
+      await runTransaction(db, async (transaction) => {
+        const userRef = doc(db, 'users', params.userId);
+        const userSnap = await transaction.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('User record not found.');
+        }
+        const userData = userSnap.data();
+        const prevAccountStatus = getSimpleAccountStatus({
+          role: userData.role as UserAccount['role'],
+          email: params.userEmail,
+          status: userData.status as AccountStatus,
+          account_status: userData.account_status as SimpleAccountStatus | undefined,
+        });
+
+        const resolvedPayId =
+          params.paymentId ||
+          (userData.registrationPaymentId ? String(userData.registrationPaymentId) : undefined);
+        const payRef = resolvedPayId ? doc(db, 'registrationPayments', resolvedPayId) : null;
+        const paySnap = payRef ? await transaction.get(payRef) : null;
+
+        const userUpdates: Record<string, unknown> = {
+          status: 'Approved',
+          account_status: 'approved',
+          payment_status: 'verified',
+          registrationPaymentStatus: 'Approved',
+          dashboard_access: true,
+          isVerified: true,
+          paymentVerifiedAt: serverTimestamp(),
+          approvedAt: serverTimestamp(),
+          rejectionReason: '',
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof params.adminNotes === 'string') {
+          userUpdates.adminNotes = params.adminNotes.trim().slice(0, 1000);
+        }
+        transaction.update(userRef, userUpdates);
+
+        if (payRef && paySnap && paySnap.exists() && paySnap.data().status === 'Pending') {
+          transaction.update(payRef, {
+            status: 'Approved',
+            reviewedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+            ...(params.adminNotes ? { adminNote: params.adminNotes.trim().slice(0, 500) } : {}),
+          });
+        }
+
+        const notifId = makeSafeId('notif');
+        transaction.set(doc(db, 'notifications', notifId), {
+          id: notifId,
+          userId: params.userId,
+          recipientEmail: (params.userEmail || 'member@bluewhalemarkethub.com').slice(0, 160),
+          subject: 'Account Approved & Activated',
+          body: 'Congratulations! Your account has been approved and your registration payment is verified. You may now log in and access your dashboard.',
+          category: 'registration_payment',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+
+        if (params.adminUser) {
+          const adminLogId = makeSafeId('alog');
+          transaction.set(doc(db, 'adminLogs', adminLogId), {
+            id: adminLogId,
+            adminUid: params.adminUser.uid,
+            adminEmail: params.adminUser.email.slice(0, 160),
+            action: 'ACCOUNT_APPROVED_AND_ACTIVATED',
+            targetUserId: params.userId,
+            targetEmail: (params.userEmail || 'unknown').slice(0, 160),
+            ...(params.username ? { targetUsername: params.username.slice(0, 64) } : {}),
+            previousStatus: prevAccountStatus,
+            newStatus: 'approved',
+            details: `Approved registration and verified payment for ${params.fullName} (${params.userEmail || params.userId})`,
+            createdAt: serverTimestamp(),
+          });
+        }
+      });
+      return;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${params.userId}`);
+    }
   }
 
   try {
@@ -1121,8 +1234,14 @@ export async function adminReviewFirebaseRegistration(params: {
     }
 
     if (params.decision === 'Rejected') {
+      userUpdates.payment_status = 'rejected';
+      userUpdates.registrationPaymentStatus = 'Rejected';
       userUpdates.rejectedAt = serverTimestamp();
-      userUpdates.rejectionReason = (params.rejectionReason || 'Your registration was not approved. Please contact support.').trim().slice(0, 500);
+      userUpdates.rejectionReason = (
+        params.rejectionReason || 'Your registration was not approved. Please contact support.'
+      )
+        .trim()
+        .slice(0, 500);
     }
 
     batch.update(userRef, userUpdates);

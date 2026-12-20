@@ -15,6 +15,7 @@ import { CRYPTO_WALLETS, type CryptoCurrencyCode } from '../data/shippingCatalog
 import { apiRequest, ApiUnavailableError, uploadReceiptFile } from '../lib/apiClient';
 import { QrCodeCanvas } from './QrCodeCanvas';
 import { mapCurrencyCodeToAssetTab, type InstructionAssetTab } from './PaymentInstructionsModal';
+import { useLanguage } from '../lib/i18n';
 
 interface DepositModalProps {
   isOpen: boolean;
@@ -113,6 +114,7 @@ export function DepositModal({
   onOpenInstructions,
   onSubmitDeposit,
 }: DepositModalProps) {
+  const { t } = useLanguage();
   const [selectedCode, setSelectedCode] = useState<CryptoCurrencyCode>('BTC');
   const [amountInput, setAmountInput] = useState<string>('250');
   const [txHash, setTxHash] = useState<string>('');
@@ -304,10 +306,10 @@ export function DepositModal({
           </div>
           <div>
             <h2 id="deposit-modal-title" className="font-display text-xl font-bold text-slate-900 dark:text-white">
-              Deposit Funds via Cryptocurrency
+              {t.payment.depositTitle}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Minimum Deposit: $100.00 · Maximum Deposit: Unlimited
+              {t.payment.depositSubtitle}
             </p>
           </div>
         </div>
@@ -317,7 +319,7 @@ export function DepositModal({
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                1. Select Cryptocurrency Network
+                {t.payment.selectNetwork}
               </label>
               {onOpenInstructions && (
                 <button
@@ -326,11 +328,11 @@ export function DepositModal({
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                 >
                   <BookOpen className="w-3.5 h-3.5" />
-                  <span>New to crypto? Step-by-step payment guide</span>
+                  <span>{t.payment.stepGuideLink}</span>
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
               {CRYPTO_WALLETS.map((w) => {
                 const active = w.code === selectedCode;
                 return (
@@ -360,7 +362,7 @@ export function DepositModal({
           {/* Step 2: Deposit Amount */}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              2. Deposit Amount (USD Equivalent)
+              {t.payment.depositAmountLabel}
             </label>
             <div className="relative">
               <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-mono text-slate-500">
@@ -382,7 +384,7 @@ export function DepositModal({
             {!isAmountValid && amountInput !== '' && (
               <p className="mt-1.5 text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
                 <ShieldAlert className="w-3.5 h-3.5" />
-                Minimum deposit is $100.00 USD.
+                {t.payment.minDepositError}
               </p>
             )}
           </div>
@@ -391,12 +393,16 @@ export function DepositModal({
           <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-5 p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 items-center">
             <div className="space-y-3 min-w-0">
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Send <span className="font-semibold text-slate-900 dark:text-white">${isAmountValid ? numericAmount.toFixed(2) : '100.00'}</span> via{' '}
+                {t.payment.sendSummaryPrefix}{' '}
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  ${isAmountValid ? numericAmount.toFixed(2) : '100.00'}
+                </span>{' '}
+                {t.payment.viaWord}{' '}
                 <span className="font-semibold text-slate-900 dark:text-white">{activeWallet.networkLabel}</span>
               </div>
               <div>
                 <div className="text-[11px] font-medium text-slate-500 mb-1">
-                  Destination Wallet Address
+                  {t.payment.destinationAddress}
                 </div>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 break-all">
@@ -405,15 +411,17 @@ export function DepositModal({
                   <button
                     type="button"
                     onClick={handleCopy}
-                    className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors inline-flex items-center gap-1.5 shrink-0"
+                    className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                   >
                     {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? 'Copied' : 'Copy'}</span>
+                    <span>{copied ? t.payment.copied : t.payment.copy}</span>
                   </button>
                 </div>
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Required confirmations: <span className="font-mono tabular-nums">{activeWallet.confirmationsRequired}</span> · Credited to wallet after manual admin confirmation
+                {t.payment.confirmationsLabel}{' '}
+                <span className="font-mono tabular-nums">{activeWallet.confirmationsRequired}</span> ·{' '}
+                {t.payment.creditedAfterAdmin}
               </div>
             </div>
 
@@ -422,6 +430,7 @@ export function DepositModal({
                 value={activeWallet.address}
                 size={140}
                 label={`${activeWallet.name} Deposit QR`}
+                caption={t.payment.scanQrLabel}
               />
             </div>
           </div>
@@ -429,7 +438,7 @@ export function DepositModal({
           {/* Step 4: Transaction Hash */}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              3. Submit Blockchain Transaction Hash (TxID)
+              {t.payment.txHashLabel}
             </label>
             <input
               type="text"
@@ -445,7 +454,7 @@ export function DepositModal({
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                4. Upload Payment Receipt (Screenshot or PDF)
+                {t.payment.receiptUploadLabel}
               </label>
               <span className="text-[11px] text-slate-500">Required for manual confirmation</span>
             </div>
@@ -542,14 +551,14 @@ export function DepositModal({
               onClick={onClose}
               className="px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
             >
-              Close
+              {t.payment.close}
             </button>
             <button
               type="submit"
               disabled={submitting || processingReceipt || !isAmountValid || !hasReceipt}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors"
             >
-              <span>{submitting ? 'Submitting...' : 'Submit Deposit & Receipt'}</span>
+              <span>{submitting ? t.payment.submittingDeposit : t.payment.submitDeposit}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>

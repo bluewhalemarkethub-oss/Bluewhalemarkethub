@@ -2,10 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
+  createUserWithEmailAndPassword,
   inMemoryPersistence,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
 } from 'firebase/auth';
 import {
   X,
@@ -24,7 +29,12 @@ import {
   FileText,
   Trash2,
 } from 'lucide-react';
-import { auth, googleProvider } from '../lib/firebase';
+import {
+  auth,
+  formatFirebaseAuthError,
+  getFirebaseAuthErrorCode,
+  googleProvider,
+} from '../lib/firebase';
 import {
   getRememberedAccounts,
   getRememberedAuthHint,
@@ -32,13 +42,14 @@ import {
   saveRememberedAuthHint,
   type RememberedAuthHint,
 } from '../lib/authMemory';
-import { ApiRequestError, apiRequest } from '../lib/apiClient';
+import { ApiRequestError, apiRequest, isApiUnavailableError } from '../lib/apiClient';
 import { useLanguage } from '../lib/i18n';
 import { CRYPTO_WALLETS, SUPPORTED_COUNTRIES, type CryptoCurrencyCode } from '../data/shippingCatalog';
 import { submitFirebaseRegistrationPayment } from '../services/firestoreMarketplace';
 import { QrCodeCanvas } from './QrCodeCanvas';
 import { processRegistrationScreenshotFile } from './RegistrationVerificationView';
 import {
+  ADMIN_EMAIL,
   getActivationBlockedMessage,
   getPaymentStatus,
   getSimpleAccountStatus,
@@ -74,6 +85,12 @@ interface AuthModalProps {
     country: string;
     phoneNumber: string;
   }) => Promise<UserAccount | void>;
+  onFirebaseEmailSuccess?: (extraProfile: {
+    fullName: string;
+    username: string;
+    country: string;
+    phoneNumber: string;
+  }) => Promise<UserAccount | void>;
 }
 
 export function AuthModal({
@@ -83,6 +100,7 @@ export function AuthModal({
   onClose,
   onJwtSuccess,
   onGoogleSuccess,
+  onFirebaseEmailSuccess,
 }: AuthModalProps) {
   const { t } = useLanguage();
   const [tab, setTab] = useState<AuthTab>(initialTab);
@@ -211,30 +229,52 @@ export function AuthModal({
     }
   }
 
+  async function handleFirebaseProfileGate(profile: UserAccount | void): Promise<boolean> {
+    if (profile && !hasDashboardAccess(profile)) {
+      const acctStatus = getSimpleAccountStatus(profile);
+      const payStatus = getPaymentStatus(profile);
+      if (
+        (payStatus === 'unpaid' || payStatus === 'rejected') &&
+        acctStatus !== 'rejected' &&
+        acctStatus !== 'suspended'
+      ) {
+        setRegistrationSuccessEmail(profile.email);
+        setRegPaymentMode('firebase');
+        setRegPaymentUser(profile);
+        setRegPaymentToken(null);
+        setRegFeeUsd(REGISTRATION_FEE_USD);
+        setRegPayAmount(String(REGISTRATION_FEE_USD));
+        setTab('registration-payment');
+        return false;
+      }
+      await signOut(auth).catch(() => {});
+      if (
+        acctStatus === 'pending' &&
+        (payStatus === 'pending_verification' || payStatus === 'verified')
+      ) {
+        setRegistrationSuccessEmail(profile.email);
+        setRegPaymentUser(profile);
+        setRegSubmittedPaymentStatus(payStatus);
+        setLoginUnderReviewSummary({
+          email: profile.email,
+          fullName: profile.fullName,
+          username: profile.username,
+          registrationCrypto: profile.registrationCrypto,
+          registrationFeeAmount: profile.registrationFeeAmount,
+          registrationTxId: profile.registrationTxId,
+          registrationSubmittedAt: profile.registrationSubmittedAt,
+        });
+        setTab('registration-pending');
+        return false;
+      }
+      setError(getActivationBlockedMessage(profile));
+      return false;
+    }
+    return true;
+  }
+
   function formatGoogleAuthError(err: unknown): string {
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err
-        ? String((err as { code?: unknown }).code || '')
-        : '';
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      return 'Google sign-in popup was closed before completing. Please try again.';
-    }
-    if (code === 'auth/popup-blocked') {
-      return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
-    }
-    if (code === 'auth/unauthorized-domain') {
-      return 'This domain is not authorized for Google Sign-In in Firebase Authentication. Please sign in with email or contact support.';
-    }
-    if (code === 'auth/operation-not-allowed') {
-      return 'Google Sign-In is currently not enabled on this project.';
-    }
-    if (code === 'auth/network-request-failed') {
-      return 'Network error while contacting Google Sign-In. Check your internet connection and try again.';
-    }
-    if (code === 'auth/account-exists-with-different-credential') {
-      return 'An account already exists with this email using a different sign-in method.';
-    }
-    return err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+    return formatFirebaseAuthError(err, 'google');
   }
 
   async function handleGoogleAuth() {
@@ -253,7 +293,7 @@ export function AuthModal({
         rawFallback.length >= 2 ? rawFallback : `bw_${result.user.uid.slice(0, 8)}`;
       const typedName = `${firstName} ${lastName}`.trim();
       const chosenName = typedName || displayName;
-      const chosenEmail = (result.user.email || '').trim();
+      const chosenEmail = (result.user.email || '').trim().toLowerCase();
       if (chosenEmail) {
         setLoginEmail(chosenEmail);
         saveRememberedAuthHint({
@@ -270,47 +310,10 @@ export function AuthModal({
         country,
         phoneNumber: phoneNumber.trim() || result.user.phoneNumber || '+1-555-0100',
       });
-      if (profile && !hasDashboardAccess(profile)) {
-        const acctStatus = getSimpleAccountStatus(profile);
-        const payStatus = getPaymentStatus(profile);
-        if (
-          (payStatus === 'unpaid' || payStatus === 'rejected') &&
-          acctStatus !== 'rejected' &&
-          acctStatus !== 'suspended'
-        ) {
-          setRegistrationSuccessEmail(profile.email);
-          setRegPaymentMode('firebase');
-          setRegPaymentUser(profile);
-          setRegPaymentToken(null);
-          setRegFeeUsd(REGISTRATION_FEE_USD);
-          setRegPayAmount(String(REGISTRATION_FEE_USD));
-          setTab('registration-payment');
-          return;
-        }
-        await signOut(auth).catch(() => {});
-        if (
-          acctStatus === 'pending' &&
-          (payStatus === 'pending_verification' || payStatus === 'verified')
-        ) {
-          setRegistrationSuccessEmail(profile.email);
-          setRegPaymentUser(profile);
-          setRegSubmittedPaymentStatus(payStatus);
-          setLoginUnderReviewSummary({
-            email: profile.email,
-            fullName: profile.fullName,
-            username: profile.username,
-            registrationCrypto: profile.registrationCrypto,
-            registrationFeeAmount: profile.registrationFeeAmount,
-            registrationTxId: profile.registrationTxId,
-            registrationSubmittedAt: profile.registrationSubmittedAt,
-          });
-          setTab('registration-pending');
-          return;
-        }
-        setError(getActivationBlockedMessage(profile));
-        return;
+      const canClose = await handleFirebaseProfileGate(profile);
+      if (canClose) {
+        onClose();
       }
-      onClose();
     } catch (err) {
       setError(formatGoogleAuthError(err));
     } finally {
@@ -322,6 +325,21 @@ export function AuthModal({
     e.preventDefault();
     setError('');
     setInfoBanner('');
+    const savedEmail = regEmail.trim().toLowerCase();
+    const chosenFullName = `${firstName} ${lastName}`.trim() || 'BlueWhale Member';
+    const rawFallbackUser = savedEmail
+      .split('@')[0]
+      .replace(/[^a-zA-Z0-9_.-]/g, '');
+    const chosenUsername =
+      username.trim().length >= 2
+        ? username.trim()
+        : rawFallbackUser.length >= 2
+          ? rawFallbackUser
+          : 'bw_member';
+    if (regPassword.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
     if (regPassword !== confirmPassword) {
       setError('Password and Confirm Password do not match.');
       return;
@@ -333,71 +351,117 @@ export function AuthModal({
 
     setLoading(true);
     try {
-      const res = await apiRequest<{
-        registered?: boolean;
-        requiresApproval?: boolean;
-        requiresPayment?: boolean;
-        registrationFeeUsd?: number;
-        registrationPaymentToken?: string;
-        account_status?: string;
-        payment_status?: string;
-        message?: string;
-        token?: string;
-        user: UserAccount;
-        verificationPreviewCode?: string;
-        emailDispatch?: EmailNotification;
-      }>('/api/auth/register', {
-        method: 'POST',
-        body: {
-          firstName,
-          lastName,
-          username,
-          email: regEmail.trim().toLowerCase(),
-          phoneNumber,
-          country,
-          password: regPassword,
-          confirmPassword,
-          antiSpamVerified: true,
-          rememberMe,
-        },
+      await applyFirebaseAuthPersistence(rememberMe);
+      const cred = await createUserWithEmailAndPassword(auth, savedEmail, regPassword);
+      await updateProfile(cred.user, { displayName: chosenFullName }).catch(() => {});
+      await sendEmailVerification(cred.user).catch(() => {});
+
+      saveRememberedAuthHint({
+        email: savedEmail,
+        fullName: chosenFullName,
+        authProvider: 'password',
       });
-      if (res.requiresApproval || !res.token) {
-        const fee = Number(res.registrationFeeUsd || REGISTRATION_FEE_USD);
-        const savedEmail = regEmail.trim().toLowerCase();
-        setRegistrationSuccessEmail(savedEmail);
-        setLoginEmail(savedEmail);
-        saveRememberedAuthHint({
-          email: savedEmail,
-          fullName: `${firstName} ${lastName}`.trim(),
-          authProvider: 'password',
-        });
-        setRememberedAccounts(getRememberedAccounts());
-        setRememberedAccount(getRememberedAuthHint());
-        setRegPassword('');
-        setConfirmPassword('');
-        setHumanChecked(false);
-        setSpamAnswer('');
-        setRegPaymentMode('jwt');
-        setRegPaymentUser(res.user);
-        setRegPaymentToken(res.registrationPaymentToken || null);
-        setRegFeeUsd(fee);
-        setRegPayAmount(String(fee));
-        if (res.registrationPaymentToken) {
-          setTab('registration-payment');
-        } else {
-          setError(t.registrationFlow.errSessionExpired);
-        }
+      setRememberedAccounts(getRememberedAccounts());
+      setRememberedAccount(getRememberedAuthHint());
+      setRegistrationSuccessEmail(savedEmail);
+      setLoginEmail(savedEmail);
+      setRegPassword('');
+      setConfirmPassword('');
+      setHumanChecked(false);
+      setSpamAnswer('');
+
+      const syncFn = onFirebaseEmailSuccess || onGoogleSuccess;
+      const profile = await syncFn({
+        fullName: chosenFullName,
+        username: chosenUsername,
+        country,
+        phoneNumber: phoneNumber.trim() || '+1-555-0100',
+      });
+
+      const canClose = await handleFirebaseProfileGate(profile);
+      if (canClose) {
+        onClose();
+      }
+      return;
+    } catch (fbErr) {
+      const fbCode = getFirebaseAuthErrorCode(fbErr);
+      if (fbCode !== 'auth/operation-not-allowed') {
+        setError(formatFirebaseAuthError(fbErr, 'register'));
+        setLoading(false);
         return;
       }
-      onJwtSuccess({
-        token: res.token,
-        user: res.user,
-        emailDispatch: res.emailDispatch,
-        verificationPreviewCode: res.verificationPreviewCode,
-      });
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Registration failed.');
+
+      // If Firebase Email/Password is disabled in Firebase Console, try Express backend when available
+      try {
+        const res = await apiRequest<{
+          registered?: boolean;
+          requiresApproval?: boolean;
+          requiresPayment?: boolean;
+          registrationFeeUsd?: number;
+          registrationPaymentToken?: string;
+          account_status?: string;
+          payment_status?: string;
+          message?: string;
+          token?: string;
+          user: UserAccount;
+          verificationPreviewCode?: string;
+          emailDispatch?: EmailNotification;
+        }>('/api/auth/register', {
+          method: 'POST',
+          body: {
+            firstName,
+            lastName,
+            username,
+            email: savedEmail,
+            phoneNumber,
+            country,
+            password: regPassword,
+            confirmPassword,
+            antiSpamVerified: true,
+            rememberMe,
+          },
+        });
+        if (res.requiresApproval || !res.token) {
+          const fee = Number(res.registrationFeeUsd || REGISTRATION_FEE_USD);
+          setRegistrationSuccessEmail(savedEmail);
+          setLoginEmail(savedEmail);
+          saveRememberedAuthHint({
+            email: savedEmail,
+            fullName: chosenFullName,
+            authProvider: 'password',
+          });
+          setRememberedAccounts(getRememberedAccounts());
+          setRememberedAccount(getRememberedAuthHint());
+          setRegPassword('');
+          setConfirmPassword('');
+          setHumanChecked(false);
+          setSpamAnswer('');
+          setRegPaymentMode('jwt');
+          setRegPaymentUser(res.user);
+          setRegPaymentToken(res.registrationPaymentToken || null);
+          setRegFeeUsd(fee);
+          setRegPayAmount(String(fee));
+          if (res.registrationPaymentToken) {
+            setTab('registration-payment');
+          } else {
+            setError(t.registrationFlow.errSessionExpired);
+          }
+          return;
+        }
+        onJwtSuccess({
+          token: res.token,
+          user: res.user,
+          emailDispatch: res.emailDispatch,
+          verificationPreviewCode: res.verificationPreviewCode,
+        });
+        onClose();
+      } catch (serverErr) {
+        if (isApiUnavailableError(serverErr)) {
+          setError(formatFirebaseAuthError(fbErr, 'register'));
+        } else {
+          setError(serverErr instanceof Error ? serverErr.message : 'Registration failed.');
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -508,8 +572,76 @@ export function AuthModal({
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setInfoBanner('');
     setLoginPaymentPromptToken(null);
+    const cleanEmail = loginEmail.trim().toLowerCase();
+    if (!cleanEmail || !loginPassword) {
+      setError('Email and password are required.');
+      return;
+    }
+
     setLoading(true);
+    let firebaseAuthError: unknown = null;
+
+    if (!needs2FA) {
+      try {
+        await applyFirebaseAuthPersistence(rememberMe);
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, loginPassword);
+
+        if (cleanEmail === ADMIN_EMAIL && !cred.user.emailVerified) {
+          await sendEmailVerification(cred.user).catch(() => {});
+          await signOut(auth).catch(() => {});
+          setError(
+            `Administrator email verification is required by server security rules. Check ${ADMIN_EMAIL} for the verification link we just sent, or click "Continue with Google" using ${ADMIN_EMAIL}.`,
+          );
+          setLoading(false);
+          return;
+        }
+
+        const displayName = (cred.user.displayName || '').trim() || 'BlueWhale Member';
+        const rawFallback = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_.-]/g, '');
+        const fallbackUser =
+          rawFallback.length >= 2 ? rawFallback : `bw_${cred.user.uid.slice(0, 8)}`;
+
+        saveRememberedAuthHint({
+          email: cleanEmail,
+          fullName: displayName,
+          authProvider: 'password',
+        });
+        setRememberedAccounts(getRememberedAccounts());
+        setRememberedAccount(getRememberedAuthHint());
+
+        const syncFn = onFirebaseEmailSuccess || onGoogleSuccess;
+        const profile = await syncFn({
+          fullName: displayName,
+          username: fallbackUser,
+          country,
+          phoneNumber: cred.user.phoneNumber || '+1-555-0100',
+        });
+        const canClose = await handleFirebaseProfileGate(profile);
+        if (canClose) {
+          setLoginPassword('');
+          onClose();
+        }
+        setLoading(false);
+        return;
+      } catch (fbErr) {
+        firebaseAuthError = fbErr;
+        const fbCode = getFirebaseAuthErrorCode(fbErr);
+        const canTryLegacyServer =
+          fbCode === 'auth/user-not-found' ||
+          fbCode === 'auth/invalid-credential' ||
+          fbCode === 'auth/wrong-password' ||
+          fbCode === 'auth/operation-not-allowed';
+        if (!canTryLegacyServer) {
+          setError(formatFirebaseAuthError(fbErr, 'login'));
+          setLoading(false);
+          return;
+        }
+      }
+    }
+
+    // Fallback to Express backend for legacy server-stored accounts (when a backend server is deployed)
     try {
       const res = await apiRequest<{
         token?: string;
@@ -519,7 +651,7 @@ export function AuthModal({
       }>('/api/auth/login', {
         method: 'POST',
         body: {
-          email: loginEmail.trim().toLowerCase(),
+          email: cleanEmail,
           password: loginPassword,
           twoFactorCode: needs2FA ? twoFactorCode : undefined,
           rememberMe,
@@ -533,7 +665,7 @@ export function AuthModal({
       }
       if (res.token && res.user) {
         saveRememberedAuthHint({
-          email: res.user.email || loginEmail.trim().toLowerCase(),
+          email: res.user.email || cleanEmail,
           fullName: res.user.fullName,
           authProvider: 'password',
         });
@@ -543,6 +675,14 @@ export function AuthModal({
         onClose();
       }
     } catch (err) {
+      if (isApiUnavailableError(err)) {
+        setError(
+          firebaseAuthError
+            ? formatFirebaseAuthError(firebaseAuthError, 'login')
+            : 'Invalid email or password. Please check your credentials and try again.',
+        );
+        return;
+      }
       if (err instanceof ApiRequestError && err.status === 403) {
         const vState = String(err.payload.verification_state || '');
         const payStatus = String(err.payload.payment_status || '');
@@ -563,7 +703,7 @@ export function AuthModal({
                   registrationSubmittedAt?: string;
                 })
               : null;
-          const reviewEmail = (summary?.email || loginEmail).trim().toLowerCase();
+          const reviewEmail = (summary?.email || cleanEmail).trim().toLowerCase();
           if (reviewEmail) {
             saveRememberedAuthHint({
               email: reviewEmail,
@@ -592,10 +732,9 @@ export function AuthModal({
         }
         setError(err instanceof Error ? err.message : 'Sign-in failed.');
         if (err.payload.canSubmitPayment) {
-          const pendingEmail = loginEmail.trim().toLowerCase();
-          if (pendingEmail) {
+          if (cleanEmail) {
             saveRememberedAuthHint({
-              email: pendingEmail,
+              email: cleanEmail,
               authProvider: 'password',
             });
             setRememberedAccounts(getRememberedAccounts());
@@ -609,7 +748,15 @@ export function AuthModal({
         }
         return;
       }
-      setError(err instanceof Error ? err.message : 'Sign-in failed.');
+      if (getFirebaseAuthErrorCode(firebaseAuthError) === 'auth/operation-not-allowed') {
+        setError(
+          err instanceof Error
+            ? err.message
+            : formatFirebaseAuthError(firebaseAuthError, 'login'),
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Sign-in failed.');
+      }
     } finally {
       setLoading(false);
     }
@@ -625,6 +772,7 @@ export function AuthModal({
       return;
     }
     setLoading(true);
+    let backendAvailable = false;
     try {
       await apiRequest<{
         dispatched: boolean;
@@ -633,11 +781,32 @@ export function AuthModal({
         method: 'POST',
         body: { email: normalizedEmail },
       });
+      backendAvailable = true;
+    } catch (serverErr) {
+      if (!isApiUnavailableError(serverErr)) {
+        // Best effort only; continue to Firebase password reset below
+      }
+    }
+
+    try {
+      await sendPasswordResetEmail(auth, normalizedEmail);
       setForgotEmail(normalizedEmail);
-      setResetSent(true);
-      setInfoBanner(t.auth.resetGenericConfirmation);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.auth.resetRequestError);
+      setResetSent(backendAvailable);
+      setInfoBanner(
+        backendAvailable
+          ? t.auth.resetGenericConfirmation
+          : `${t.auth.resetGenericConfirmation} Check your inbox for the Firebase password reset link.`,
+      );
+    } catch (fbErr) {
+      const fbCode = getFirebaseAuthErrorCode(fbErr);
+      if (fbCode === 'auth/user-not-found' || backendAvailable) {
+        // Preserve non-enumerating confirmation response
+        setForgotEmail(normalizedEmail);
+        setResetSent(backendAvailable);
+        setInfoBanner(t.auth.resetGenericConfirmation);
+      } else {
+        setError(formatFirebaseAuthError(fbErr, 'reset'));
+      }
     } finally {
       setLoading(false);
     }

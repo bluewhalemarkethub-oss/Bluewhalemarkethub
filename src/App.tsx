@@ -474,7 +474,20 @@ export default function App() {
           return;
         }
         try {
+          const fbEmailLower = (fbUser.email || '').trim().toLowerCase();
+          if (fbEmailLower === ADMIN_EMAIL && !fbUser.emailVerified) {
+            await signOut(auth).catch(() => {});
+            setCurrentUser(null);
+            setAdminAccessError(
+              `Please verify your administrator email (${ADMIN_EMAIL}) before accessing the Admin Portal, or sign in with Google.`,
+            );
+            setActiveView('marketplace');
+            return;
+          }
           const ctx = securityCtxRef.current;
+          const isPasswordProvider = fbUser.providerData.some(
+            (p) => p.providerId === 'password',
+          );
           const profile = await ensureFirebaseUserProfile({
             uid: fbUser.uid,
             email: fbUser.email || '',
@@ -485,6 +498,7 @@ export default function App() {
             ipAddress: ctx.ipAddress,
             userAgent: ctx.userAgent,
             deviceLabel: ctx.deviceLabel,
+            authMethod: isPasswordProvider ? 'Email/Password' : 'Google OAuth',
           });
           void syncGoogleRecordWithServer(fbUser, {
             fullName: profile.fullName,
@@ -3163,12 +3177,54 @@ export default function App() {
             ipAddress: ctx.ipAddress,
             userAgent: ctx.userAgent,
             deviceLabel: ctx.deviceLabel,
+            authMethod: 'Google OAuth',
           });
           void syncGoogleRecordWithServer(fbUser, extra);
           saveRememberedAuthHint({
             email: profile.email || fbUser.email || '',
             fullName: profile.fullName || extra.fullName,
             authProvider: 'google',
+          });
+          if (!isUserAccountApproved(profile)) {
+            return profile;
+          }
+          setAuthMode('firebase');
+          setCurrentUser(profile);
+          setAuthReady(true);
+          if (SUPPORTED_COUNTRIES.includes(profile.country as SupportedCountry)) {
+            setPreferredCountry(profile.country as SupportedCountry);
+          }
+          if (isExclusiveAdmin(profile)) {
+            navigateToView('admin');
+          } else {
+            setDashboardTab('dashboard');
+            navigateToView('dashboard');
+          }
+          return profile;
+        }}
+        onFirebaseEmailSuccess={async (extra) => {
+          const fbUser = auth.currentUser;
+          if (!fbUser) {
+            throw new Error('Sign-in did not return an active session. Please try again.');
+          }
+          const ctx = securityCtxRef.current;
+          const profile = await ensureFirebaseUserProfile({
+            uid: fbUser.uid,
+            email: fbUser.email || '',
+            fullName: extra.fullName,
+            username: extra.username,
+            country: extra.country,
+            phoneNumber: extra.phoneNumber,
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+            deviceLabel: ctx.deviceLabel,
+            authMethod: 'Email/Password',
+          });
+          void syncGoogleRecordWithServer(fbUser, extra);
+          saveRememberedAuthHint({
+            email: profile.email || fbUser.email || '',
+            fullName: profile.fullName || extra.fullName,
+            authProvider: 'password',
           });
           if (!isUserAccountApproved(profile)) {
             return profile;

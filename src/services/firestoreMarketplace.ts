@@ -174,6 +174,7 @@ export async function ensureFirebaseUserProfile(params: {
   ipAddress: string;
   userAgent: string;
   deviceLabel: string;
+  authMethod?: string;
 }): Promise<UserAccount> {
   const existingSync = inFlightProfileSyncs.get(params.uid);
   if (existingSync) {
@@ -197,7 +198,7 @@ export async function ensureFirebaseUserProfile(params: {
           : `bw_${params.uid.slice(0, 8)}`.slice(0, 40);
     const rawCountry = (params.country || '').trim().slice(0, 64);
     const cleanCountry = rawCountry.length >= 2 ? rawCountry : 'United States';
-    const rawEmail = (params.email || '').trim().slice(0, 160);
+    const rawEmail = (params.email || '').trim().toLowerCase().slice(0, 160);
     const cleanEmail =
       rawEmail.length >= 3 ? rawEmail : `${params.uid.slice(0, 12)}@bluewhale.local`;
     const rawPhone = (params.phoneNumber || '').trim().slice(0, 32);
@@ -205,6 +206,7 @@ export async function ensureFirebaseUserProfile(params: {
     const cleanIp = (params.ipAddress || '').trim().slice(0, 64) || '127.0.0.1';
     const cleanUa = (params.userAgent || '').trim().slice(0, 240) || 'Browser';
     const cleanDevice = (params.deviceLabel || '').trim().slice(0, 80) || 'Desktop Browser';
+    const cleanAuthMethod = (params.authMethod || 'Google OAuth').trim().slice(0, 40) || 'Google OAuth';
 
     try {
       const snap = await getDoc(userRef);
@@ -263,7 +265,7 @@ export async function ensureFirebaseUserProfile(params: {
           ipAddress: cleanIp,
           userAgent: cleanUa,
           deviceLabel: cleanDevice,
-          authMethod: 'Google OAuth',
+          authMethod: cleanAuthMethod,
           createdAt: serverTimestamp(),
         });
 
@@ -309,7 +311,7 @@ export async function ensureFirebaseUserProfile(params: {
         ipAddress: cleanIp,
         userAgent: cleanUa,
         deviceLabel: cleanDevice,
-        authMethod: 'Google OAuth',
+        authMethod: cleanAuthMethod,
         createdAt: serverTimestamp(),
       });
 

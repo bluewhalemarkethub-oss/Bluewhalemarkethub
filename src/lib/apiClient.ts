@@ -19,6 +19,17 @@ export class ApiRequestError extends Error {
   }
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(url: string): string {
+  if (!RAW_API_BASE || /^https?:\/\//i.test(url)) return url;
+  return `${RAW_API_BASE}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
+export function isApiUnavailableError(err: unknown): boolean {
+  return err instanceof ApiUnavailableError;
+}
+
 function isJsonResponse(res: Response): boolean {
   const ct = res.headers.get('content-type') || '';
   return ct.toLowerCase().includes('application/json');
@@ -26,7 +37,7 @@ function isJsonResponse(res: Response): boolean {
 
 export async function ensureCsrfToken(forceRefresh = false): Promise<string> {
   if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
-  const res = await fetch('/api/security/csrf', {
+  const res = await fetch(resolveApiUrl('/api/security/csrf'), {
     credentials: 'include',
     cache: 'no-store',
   });
@@ -65,7 +76,7 @@ export async function apiRequest<T>(
       headers['X-CSRF-Token'] = await ensureCsrfToken(forceFreshCsrf);
     }
 
-    return fetch(url, {
+    return fetch(resolveApiUrl(url), {
       method,
       headers,
       credentials: 'include',
@@ -133,7 +144,7 @@ export async function uploadReceiptFile(
     if (options.clientUid) {
       headers['X-Client-Uid'] = options.clientUid;
     }
-    return fetch('/api/uploads/receipt', {
+    return fetch(resolveApiUrl('/api/uploads/receipt'), {
       method: 'POST',
       headers,
       credentials: 'include',
